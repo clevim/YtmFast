@@ -67,23 +67,25 @@ pub struct DiskLoader {
 /// Covers written to disk between two checks of the cache's size (also checked at start-up).
 const PRUNE_EVERY: u64 = 200;
 
-/// Reads `path`, or downloads `uri` (and keeps it on disk).
-fn fetch(uri: &str, path: &std::path::Path) -> Entry {
+/// Reads `path`, or downloads `uri` (and keeps it on disk). Returns `(entry, wrote_to_disk)`.
+fn fetch(uri: &str, path: &std::path::Path) -> (Entry, bool) {
     let now = std::time::Instant::now();
     match std::fs::read(path) {
-        Ok(b) => Entry::Ready(b.into(), 0),
+        Ok(b) => (Entry::Ready(b.into(), 0), false),
         Err(_) => match ehttp::fetch_blocking(&ehttp::Request::get(uri)) {
-            Ok(r) if r.ok && r.bytes.len() > MAX_IMAGE => Entry::Failed("imagem grande demais".into(), now),
+            Ok(r) if r.ok && r.bytes.len() > MAX_IMAGE => (Entry::Failed(crate::i18n::tr("imagem grande demais").into(), now), false),
             Ok(r) if r.ok => {
                 // Written aside and renamed: a crash mid-write must not leave a broken cover behind.
                 let tmp = path.with_extension("part");
-                if std::fs::write(&tmp, &r.bytes).is_ok() {
-                    std::fs::rename(&tmp, path).ok();
-                }
-                Entry::Ready(r.bytes.into(), 0)
+                let wrote = if std::fs::write(&tmp, &r.bytes).is_ok() {
+                    std::fs::rename(&tmp, path).is_ok()
+                } else {
+                    false
+                };
+                (Entry::Ready(r.bytes.into(), 0), wrote)
             }
-            Ok(r) => Entry::Failed(format!("HTTP {}", r.status), now),
-            Err(e) => Entry::Failed(e, now),
+            Ok(r) => (Entry::Failed(format!("HTTP {}", r.status), now), false),
+            Err(e) => (Entry::Failed(e, now), false),
         },
     }
 }
@@ -122,17 +124,18 @@ impl DiskLoader {
         let (jobs, rx) = std::sync::mpsc::channel::<Job>();
         let rx = Arc::new(Mutex::new(rx));
         let seq = Arc::new(std::sync::atomic::AtomicU64::new(1));
+        let writes = Arc::new(std::sync::atomic::AtomicU64::new(0));
         for _ in 0..WORKERS {
-            let (rx, cache, seq, dir) = (rx.clone(), cache.clone(), seq.clone(), dir.clone());
+            let (rx, cache, seq, writes, dir) = (rx.clone(), cache.clone(), seq.clone(), writes.clone(), dir.clone());
             std::thread::spawn(move || {
                 loop {
                     // The lock only covers taking a job, not doing it.
                     let job = rx.lock().unwrap_or_else(|e| e.into_inner()).recv();
                     let Ok((uri, path, ctx)) = job else { break };
-                    let entry = fetch(&uri, &path);
+                    let (entry, wrote) = fetch(&uri, &path);
                     let n = seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    // A long session keeps adding covers: hold the disk budget then too.
-                    if n % PRUNE_EVERY == 0 {
+                    // A long session keeps adding covers: hold the disk budget when writes accumulate.
+                    if wrote && writes.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % PRUNE_EVERY == 0 {
                         prune(&dir, MAX_CACHE);
                     }
                     store(&mut cache.lock().unwrap_or_else(|e| e.into_inner()), uri, entry, n);
@@ -144,10 +147,23 @@ impl DiskLoader {
     }
 
     fn file(&self, uri: &str) -> PathBuf {
-        let mut h = std::hash::DefaultHasher::new();
-        uri.hash(&mut h);
-        self.dir.join(format!("{:016x}", h.finish()))
+        cover_file_in(&self.dir, uri)
     }
+}
+
+fn cover_file_in(dir: &std::path::Path, uri: &str) -> PathBuf {
+    let mut h = std::hash::DefaultHasher::new();
+    uri.hash(&mut h);
+    dir.join(format!("{:016x}", h.finish()))
+}
+
+/// Returns the cached on-disk cover path if `uri` has already been downloaded.
+pub fn cached_path(uri: &str) -> Option<PathBuf> {
+    if uri.is_empty() {
+        return None;
+    }
+    let p = cover_file_in(&crate::settings::cache_dir().join("art"), uri);
+    p.is_file().then_some(p)
 }
 
 impl BytesLoader for DiskLoader {

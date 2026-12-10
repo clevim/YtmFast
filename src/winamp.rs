@@ -222,6 +222,7 @@ pub struct State<'a> {
     pub kbps: u32,
     pub khz: u32,
     pub stereo: bool,
+    pub animate: bool,
     pub bars: &'a [f32; 19],
 }
 
@@ -265,7 +266,7 @@ impl Painter<'_> {
 
 /// Position of a character in text.bmp (row, column), Webamp's FONT_LOOKUP.
 fn glyph(c: char) -> (u32, u32) {
-    let c = c.to_ascii_lowercase();
+    let c = c.to_lowercase().next().unwrap_or(c);
     match c {
         'a'..='z' => (0, c as u32 - 'a' as u32),
         '0'..='9' => (1, c as u32 - '0' as u32),
@@ -409,10 +410,10 @@ pub fn draw(ui: &mut Ui, skin: &Skin, st: &State) -> Vec<Event> {
     let label = format!("{} *** ", st.title);
     let width_px = label.chars().count() as f32 * 5.0;
     let fits = st.title.chars().count() as f32 * 5.0 <= 154.0;
-    let offset = if fits { 0.0 } else { (ui.input(|i| i.time) as f32 * 24.0) % width_px };
-    let shown = if fits { st.title.to_string() } else { format!("{label}{label}") };
+    let offset = if fits || !st.animate { 0.0 } else { (ui.input(|i| i.time) as f32 * 24.0) % width_px };
+    let shown = if fits || !st.animate { st.title.to_string() } else { format!("{label}{label}") };
     text(&p, &shown, 111.0, 27.0, 154.0, offset);
-    if !fits {
+    if !fits && st.animate {
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(40));
     }
 
@@ -463,9 +464,11 @@ pub fn draw(ui: &mut Ui, skin: &Skin, st: &State) -> Vec<Event> {
     ev
 }
 
-/// 19 log-spaced band levels (0..1) from mono samples, with Winamp-style falloff.
+/// 19 log-spaced band levels (0..1) from mono samples, with a Hann-windowed 512-point radix-2 FFT
+/// and Winamp-style falloff.
 pub fn analyse(pcm: &[f32], bars: &mut [f32; 19]) {
-    let n = pcm.len().min(512);
+    const N: usize = 512;
+    let n = pcm.len().min(N);
     if n < 64 {
         for b in bars.iter_mut() {
             *b = (*b - 0.04).max(0.0);
@@ -473,22 +476,56 @@ pub fn analyse(pcm: &[f32], bars: &mut [f32; 19]) {
         return;
     }
     let x = &pcm[pcm.len() - n..];
-    for (i, bar) in bars.iter_mut().enumerate() {
-        // Bin range for band i on a log scale from bin 1 to n/2.
-        let lo = (n as f32 / 2.0).powf(i as f32 / 19.0).max(1.0) as usize;
-        let hi = ((n as f32 / 2.0).powf((i + 1) as f32 / 19.0) as usize).max(lo + 1);
-        let mut peak = 0.0f32;
-        for k in lo..hi.min(n / 2) {
-            // Goertzel: one bin's magnitude without per-sample trig.
-            let coeff = 2.0 * (std::f32::consts::TAU * k as f32 / n as f32).cos();
-            let (mut s1, mut s2) = (0.0f32, 0.0f32);
-            for v in x {
-                let s0 = v + coeff * s1 - s2;
-                s2 = s1;
-                s1 = s0;
+    let mut re = [0.0f32; N];
+    let mut im = [0.0f32; N];
+    let denom = (n - 1).max(1) as f32;
+    for (i, &v) in x.iter().enumerate() {
+        let w = 0.5 * (1.0 - (std::f32::consts::TAU * i as f32 / denom).cos());
+        re[i] = v * w;
+    }
+    // Bit-reversal permutation.
+    let mut j = 0usize;
+    for i in 1..N {
+        let mut bit = N >> 1;
+        while j & bit != 0 {
+            j ^= bit;
+            bit >>= 1;
+        }
+        j ^= bit;
+        if i < j {
+            re.swap(i, j);
+        }
+    }
+    // In-place Cooley-Tukey radix-2 FFT.
+    let mut len = 2usize;
+    while len <= N {
+        let half = len >> 1;
+        let ang = -std::f32::consts::TAU / len as f32;
+        let (w_sin, w_cos) = ang.sin_cos();
+        for start in (0..N).step_by(len) {
+            let (mut wr, mut wi) = (1.0f32, 0.0f32);
+            for k in 0..half {
+                let (u_re, u_im) = (re[start + k], im[start + k]);
+                let (tr, ti) = (re[start + k + half] * wr - im[start + k + half] * wi, re[start + k + half] * wi + im[start + k + half] * wr);
+                re[start + k] = u_re + tr;
+                im[start + k] = u_im + ti;
+                re[start + k + half] = u_re - tr;
+                im[start + k + half] = u_im - ti;
+                let nwr = wr * w_cos - wi * w_sin;
+                wi = wr * w_sin + wi * w_cos;
+                wr = nwr;
             }
-            let power = (s1 * s1 + s2 * s2 - coeff * s1 * s2).max(0.0);
-            peak = peak.max(power.sqrt() / n as f32);
+        }
+        len <<= 1;
+    }
+    let scale = 1.0 / (n as f32 * 0.5);
+    for (i, bar) in bars.iter_mut().enumerate() {
+        let lo = (N as f32 / 2.0).powf(i as f32 / 19.0).max(1.0) as usize;
+        let hi = ((N as f32 / 2.0).powf((i + 1) as f32 / 19.0) as usize).max(lo + 1);
+        let mut peak = 0.0f32;
+        for k in lo..hi.min(N / 2) {
+            let mag = (re[k] * re[k] + im[k] * im[k]).sqrt() * scale;
+            peak = peak.max(mag);
         }
         let level = ((peak.max(1e-6).log10() + 3.2) / 2.6).clamp(0.0, 1.0);
         *bar = if level > *bar { level } else { (*bar - 0.04).max(level) };
@@ -518,6 +555,10 @@ mod tests {
         assert_eq!(glyph('A'), (0, 0));
         assert_eq!(glyph('9'), (1, 9));
         assert_eq!(glyph('ã'), (0, 0));
+        assert_eq!(glyph('Á'), (0, 0));
+        assert_eq!(glyph('É'), (0, 4));
+        assert_eq!(glyph('Ç'), (0, 2));
+        assert_eq!(glyph('Ã'), (0, 0));
         assert_eq!(glyph('~'), (0, 30));
     }
 

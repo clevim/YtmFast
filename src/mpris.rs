@@ -28,6 +28,8 @@ pub enum MediaControlEvent {
     SeekBy(SeekDirection, Duration),
     SetPosition(MediaPosition),
     SetVolume(f64),
+    Shuffle(bool),
+    LoopStatus(crate::settings::Repeat),
     OpenUri(String),
     Raise,
     Quit,
@@ -55,7 +57,6 @@ const PATH: &str = "/org/mpris/MediaPlayer2";
 
 type Handler = Arc<dyn Fn(MediaControlEvent) + Send + Sync>;
 
-#[derive(Default)]
 struct State {
     status: &'static str,
     meta: HashMap<String, OwnedValue>,
@@ -63,6 +64,24 @@ struct State {
     position: i64,
     at: Option<std::time::Instant>,
     volume: f64,
+    rate: f64,
+    shuffle: bool,
+    loop_status: &'static str,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            status: "",
+            meta: HashMap::new(),
+            position: 0,
+            at: None,
+            volume: 1.0,
+            rate: 1.0,
+            shuffle: false,
+            loop_status: "None",
+        }
+    }
 }
 
 type Shared = Arc<Mutex<State>>;
@@ -174,16 +193,37 @@ impl Player {
         (self.h)(MediaControlEvent::SetVolume(v.clamp(0.0, 1.0)));
     }
     #[zbus(property)]
+    fn shuffle(&self) -> bool {
+        self.st().shuffle
+    }
+    #[zbus(property)]
+    fn set_shuffle(&mut self, v: bool) {
+        (self.h)(MediaControlEvent::Shuffle(v));
+    }
+    #[zbus(property)]
+    fn loop_status(&self) -> String {
+        self.st().loop_status.into()
+    }
+    #[zbus(property)]
+    fn set_loop_status(&mut self, v: String) {
+        let rep = match v.as_str() {
+            "Track" => crate::settings::Repeat::One,
+            "Playlist" => crate::settings::Repeat::All,
+            _ => crate::settings::Repeat::Off,
+        };
+        (self.h)(MediaControlEvent::LoopStatus(rep));
+    }
+    #[zbus(property)]
     fn rate(&self) -> f64 {
-        1.0
+        self.st().rate
     }
     #[zbus(property)]
     fn minimum_rate(&self) -> f64 {
-        1.0
+        0.5
     }
     #[zbus(property)]
     fn maximum_rate(&self) -> f64 {
-        1.0
+        2.0
     }
     #[zbus(property)]
     fn can_go_next(&self) -> bool {
@@ -215,6 +255,9 @@ enum Change {
     Status,
     Meta,
     Volume,
+    Rate,
+    Shuffle,
+    LoopStatus,
     Seeked(i64),
 }
 
@@ -249,6 +292,9 @@ impl Controls {
                     Change::Status => p.playback_status_changed(e).await,
                     Change::Meta => p.metadata_changed(e).await,
                     Change::Volume => p.volume_changed(e).await,
+                    Change::Rate => p.rate_changed(e).await,
+                    Change::Shuffle => p.shuffle_changed(e).await,
+                    Change::LoopStatus => p.loop_status_changed(e).await,
                     Change::Seeked(us) => Player::seeked(e, us).await,
                 };
             }
@@ -323,6 +369,38 @@ impl Controls {
             st.volume = v;
             drop(st);
             self.tx.send(Change::Volume).ok();
+        }
+    }
+
+    pub fn set_rate(&mut self, r: f64) {
+        let mut st = self.st();
+        if (st.rate - r).abs() > 0.004 {
+            st.rate = r;
+            drop(st);
+            self.tx.send(Change::Rate).ok();
+        }
+    }
+
+    pub fn set_shuffle(&mut self, on: bool) {
+        let mut st = self.st();
+        if st.shuffle != on {
+            st.shuffle = on;
+            drop(st);
+            self.tx.send(Change::Shuffle).ok();
+        }
+    }
+
+    pub fn set_loop_status(&mut self, rep: crate::settings::Repeat) {
+        let s = match rep {
+            crate::settings::Repeat::Off => "None",
+            crate::settings::Repeat::One => "Track",
+            crate::settings::Repeat::All => "Playlist",
+        };
+        let mut st = self.st();
+        if st.loop_status != s {
+            st.loop_status = s;
+            drop(st);
+            self.tx.send(Change::LoopStatus).ok();
         }
     }
 }

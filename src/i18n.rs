@@ -250,6 +250,11 @@ fn en(s: &str) -> Option<&'static str> {
         }
         "Perfil do {} não encontrado." => "{} profile not found.",
         "navegador desconhecido" => "unknown browser",
+        "navegador" => "browser",
+        "/caminho/para/cookies.txt" => "/path/to/cookies.txt",
+        "imagem grande demais" => "image too large",
+        "Nenhum resultado encontrado." => "No results found.",
+        "A fila está vazia." => "The queue is empty.",
         "Trocar de conta" => "Switch account",
         "Sair da conta" => "Sign out",
         // Settings: tabs and cards

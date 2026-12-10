@@ -71,10 +71,16 @@ pub fn c() -> Palette {
 }
 /// Runs `f` with `pal` as the palette (the compact player's LCD style), then puts the theme's back.
 pub fn with_palette<R>(pal: Palette, f: impl FnOnce() -> R) -> R {
-    let old = std::mem::replace(&mut LOOK.write().unwrap().pal, pal);
-    let r = f();
-    LOOK.write().unwrap().pal = old;
-    r
+    struct Guard(Palette);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            if let Ok(mut g) = LOOK.write() {
+                g.pal = self.0;
+            }
+        }
+    }
+    let _guard = Guard(std::mem::replace(&mut LOOK.write().unwrap().pal, pal));
+    f()
 }
 
 pub fn look() -> Look {

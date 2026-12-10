@@ -10,6 +10,7 @@ use crate::{Act, App};
 use crate::i18n::tr;
 
 pub const W: f32 = 320.0;
+pub const COVER_SIZE: f32 = 280.0;
 const MAIN_H: f32 = 132.0;
 const EQ_H: f32 = 150.0;
 const PL_H: f32 = 228.0;
@@ -17,6 +18,9 @@ const STRIP: f32 = 18.0;
 const ROW: f32 = 18.0;
 
 pub fn height(s: &Settings) -> f32 {
+    if s.deck_style == DeckStyle::Cover {
+        return COVER_SIZE;
+    }
     MAIN_H + if s.deck_eq { EQ_H } else { 0.0 } + if s.deck_playlist { PL_H } else { 0.0 }
 }
 
@@ -190,10 +194,81 @@ fn small_button(ui: &mut egui::Ui, r: Rect, id: &str, icon: Icon, hint: &str) ->
 
 impl App {
     pub(crate) fn deck(&mut self, ui: &mut egui::Ui) {
+        if self.s.deck_style == DeckStyle::Cover {
+            return self.deck_cover(ui);
+        }
         if self.s.deck_style == DeckStyle::Lcd {
             return crate::theme::with_palette(lcd(c()), || self.deck_sections(ui));
         }
         self.deck_sections(ui);
+    }
+
+    fn deck_cover(&mut self, ui: &mut egui::Ui) {
+        let full = Rect::from_min_size(ui.max_rect().min, vec2(COVER_SIZE, COVER_SIZE).min(ui.max_rect().size()));
+        let bg = ui.interact(full, ui.id().with("deck-cover-bg"), Sense::drag());
+        ui::drag_window(ui, &bg);
+        let tr = self.current().cloned();
+        let p = c();
+        if let Some(t) = &tr {
+            ui::paint_cover(ui, &t.cover, full, 0);
+        } else {
+            ui::gradient(ui, full, p.bar, p.bg);
+        }
+        let pointer_in = ui.ctx().input(|i| i.pointer.hover_pos()).is_some_and(|pos| full.contains(pos));
+        let alpha = ui.ctx().animate_bool_with_time(ui.id().with("cover-hov"), pointer_in || tr.is_none(), 0.14);
+        if alpha > 0.01 {
+            let scrim = Color32::from_black_alpha((175.0 * alpha) as u8);
+            let top = Rect::from_min_size(full.min, vec2(full.width(), 64.0));
+            ui::gradient(ui, top, scrim, Color32::TRANSPARENT);
+            let bot = Rect::from_min_max(pos2(full.left(), full.bottom() - 96.0), full.max);
+            ui::gradient(ui, bot, Color32::TRANSPARENT, scrim);
+
+            let fg = Color32::from_white_alpha((255.0 * alpha) as u8);
+            let fg2 = Color32::from_white_alpha((185.0 * alpha) as u8);
+            let expand_r = Rect::from_min_size(pos2(full.right() - 28.0, full.top() + 8.0), vec2(20.0, 20.0));
+            let eresp = ui.interact(expand_r, ui.id().with("cover-expand"), Sense::click());
+            ui::paint_icon(ui.painter(), Icon::Shrink, expand_r.shrink(3.0), fg);
+            if eresp.on_hover_text(crate::i18n::tr("Janela completa")).clicked() {
+                self.acts.push(Act::Mini(false));
+            }
+
+            if let Some(t) = &tr {
+                let title_g = ui::line(ui, &t.name, ui::bold(14.0), fg, full.width() - 24.0);
+                let artist_g = ui::line(ui, &ui::artists(t), ui::regular(12.0), fg2, full.width() - 24.0);
+                ui.painter().galley(pos2(full.left() + 12.0, full.bottom() - 82.0), title_g, fg);
+                ui.painter().galley(pos2(full.left() + 12.0, full.bottom() - 62.0), artist_g, fg2);
+            }
+            let cy = full.bottom() - 32.0;
+            let mid = full.center().x;
+            for (dx, icon, kind, sz) in [
+                (-38.0, Icon::Prev, 0u8, 24.0),
+                (0.0, if self.pl.paused { Icon::Play } else { Icon::Pause }, 1, 32.0),
+                (38.0, Icon::Next, 2, 24.0),
+            ] {
+                let r = Rect::from_center_size(pos2(mid + dx, cy), vec2(sz, sz));
+                let resp = ui.interact(r, ui.id().with(("cov-btn", dx as i32)), Sense::click());
+                if dx == 0.0 {
+                    ui.painter().circle_filled(r.center(), sz / 2.0, p.accent.gamma_multiply(alpha));
+                    ui::paint_icon(ui.painter(), icon, r.shrink(7.0), Color32::WHITE.gamma_multiply(alpha));
+                } else {
+                    ui::paint_icon(ui.painter(), icon, r.shrink(3.0), fg);
+                }
+                if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    match kind {
+                        0 => drop(self.mpv.command("playlist-prev", &[])),
+                        1 => drop(self.mpv.command("cycle", &["pause"])),
+                        _ => drop(self.mpv.command("playlist-next", &[])),
+                    }
+                }
+            }
+            let frac = if self.pl.dur > 0.0 { (self.pl.time / self.pl.dur) as f32 } else { 0.0 };
+            let srect = Rect::from_min_max(pos2(full.left() + 10.0, full.bottom() - 14.0), pos2(full.right() - 10.0, full.bottom() - 2.0));
+            let (sr, nf) = ui::seek_bar(ui, srect, "cover-seek", frac, p.accent);
+            if (sr.dragged() || sr.clicked()) && self.pl.dur > 0.0 {
+                let t = f64::from(nf) * self.pl.dur;
+                self.mpv.command("seek", &[&format!("{t:.1}"), "absolute"]).ok();
+            }
+        }
     }
 
     fn deck_sections(&mut self, ui: &mut egui::Ui) {
@@ -202,7 +277,11 @@ impl App {
         if !self.pcm.is_empty() || self.pl.paused || self.pl.pos < 0 {
             crate::winamp::analyse(&self.pcm, &mut self.bars);
         }
-        if self.pl.pos >= 0 && !self.pl.paused || self.bars.iter().any(|b| *b > 0.0) {
+        #[cfg(target_os = "linux")]
+        let pw_active = self.pw.is_some();
+        #[cfg(not(target_os = "linux"))]
+        let pw_active = false;
+        if (self.pl.pos >= 0 && !self.pl.paused && pw_active) || self.bars.iter().any(|b| *b > 0.0) {
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
         }
         // The window is locked to this size; drawing at it also keeps a compositor that ignored the
@@ -293,7 +372,8 @@ impl App {
         let g = ui.painter().layout_no_wrap(title.clone(), ui::medium(12.0), p.text);
         let clip = Rect::from_min_size(pos2(tx, d.top() + 6.0), vec2(tw, 18.0));
         let painter = ui.painter().with_clip_rect(clip);
-        if g.size().x <= tw {
+        let animate = playing && !self.pl.paused && !self.s.reduce_motion;
+        if g.size().x <= tw || !animate {
             painter.galley(clip.left_top(), g, p.text);
         } else {
             let gap = 40.0;
@@ -310,11 +390,11 @@ impl App {
             let g = ui::line(ui, &format!("♪ {line}"), ui::medium(11.0), p.accent, d.right() - 8.0 - tx);
             ui.painter().galley(pos2(tx, d.top() + 30.0), g, p.accent);
         } else if playing {
-            let kbps = (m.get_property::<f64>("audio-bitrate").unwrap_or(0.0) / 1000.0).round();
-            let khz = m.get_property::<i64>("audio-params/samplerate").unwrap_or(0) as f64 / 1000.0;
+            let kbps = (self.pl.kbps / 1000.0).round();
+            let khz = self.pl.khz as f64 / 1000.0;
             let info = format!("{kbps:.0} kbps   {khz:.1} kHz");
             ui.painter().text(pos2(tx, d.top() + 30.0), egui::Align2::LEFT_TOP, info, ui::regular(10.5), p.text2);
-            let stereo = m.get_property::<i64>("audio-params/channel-count").unwrap_or(2) >= 2;
+            let stereo = self.pl.stereo;
             let badge = |x: f32, label: &str, on: bool| {
                 ui.painter().text(pos2(x, d.top() + 31.0), egui::Align2::RIGHT_TOP, label, ui::bold(9.0), if on { p.accent } else { p.text2.gamma_multiply(0.45) });
             };
@@ -327,7 +407,9 @@ impl App {
         let frac = if self.pl.dur > 0.0 { (self.pl.time / self.pl.dur) as f32 } else { 0.0 };
         let (resp, f) = ui::seek_bar(ui, seek, "deck-seek", frac, p.accent);
         if (resp.drag_stopped() || resp.clicked()) && self.pl.dur > 0.0 {
-            m.command("seek", &[&(f as f64 * self.pl.dur).to_string(), "absolute"]).ok();
+            let target = f as f64 * self.pl.dur;
+            self.pl.time = target;
+            m.command("seek", &[&target.to_string(), "absolute"]).ok();
         }
 
         // Controls.
@@ -357,11 +439,13 @@ impl App {
             ui.add_space(8.0);
             // Volume: drag or mouse wheel.
             let (vr, _) = ui.allocate_exact_size(vec2(58.0, 18.0), Sense::hover());
-            let muted: bool = m.get_property("mute").unwrap_or(false);
+            let muted = self.pl.muted;
             let (vresp, v) = ui::seek_bar(ui, vr, "deck-vol", if muted { 0.0 } else { (self.pl.vol / 100.0) as f32 }, p.text);
             if vresp.is_pointer_button_down_on() {
+                self.pl.muted = false;
+                self.pl.vol = v as f64 * 100.0;
                 m.set_property("mute", false).ok();
-                m.set_property("volume", v as f64 * 100.0).ok();
+                m.set_property("volume", self.pl.vol).ok();
             }
             if vresp.drag_stopped() || vresp.clicked() {
                 self.s.volume = v as f64 * 100.0;

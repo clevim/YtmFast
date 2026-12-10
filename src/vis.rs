@@ -24,6 +24,7 @@ unsafe extern "C" fn on_update(ctx: *mut c_void) {
 }
 
 struct Target {
+    gl: Arc<glow::Context>,
     fbo: glow::Framebuffer,
     tex: glow::Texture,
     id: egui::TextureId,
@@ -68,7 +69,7 @@ impl Vis {
 
     /// Renders the latest frame at `size` pixels. Returns the texture to draw and whether
     /// a new frame landed in it.
-    pub fn frame(&mut self, gl: &glow::Context, frame: &mut eframe::Frame, size: [i32; 2]) -> (egui::TextureId, bool) {
+    pub fn frame(&mut self, gl: &Arc<glow::Context>, frame: &mut eframe::Frame, size: [i32; 2]) -> (egui::TextureId, bool) {
         let size = [size[0].max(1), size[1].max(1)];
         // SAFETY: plain GL / mpv render calls on eframe's current context, from the UI thread.
         unsafe {
@@ -76,7 +77,7 @@ impl Vis {
                 let tex = gl.create_texture().expect("gl texture");
                 let fbo = gl.create_framebuffer().expect("gl framebuffer");
                 let id = frame.register_native_glow_texture(tex);
-                self.target = Some(Target { fbo, tex, id, size: [0, 0] });
+                self.target = Some(Target { gl: gl.clone(), fbo, tex, id, size: [0, 0] });
             }
             let t = self.target.as_mut().unwrap();
             if t.size != size {
@@ -112,7 +113,13 @@ impl Vis {
 
 impl Drop for Vis {
     fn drop(&mut self) {
-        // SAFETY: created in `new`, freed once.
-        unsafe { sys::mpv_render_context_free(self.rc) }
+        // SAFETY: created in `new`, freed once; GL resources deleted while context is alive.
+        unsafe {
+            sys::mpv_render_context_free(self.rc);
+            if let Some(t) = self.target.take() {
+                t.gl.delete_framebuffer(t.fbo);
+                t.gl.delete_texture(t.tex);
+            }
+        }
     }
 }

@@ -5,33 +5,41 @@ mod i18n;
 mod audio;
 mod crossfade;
 mod deck;
+mod discord;
 mod heat;
 mod home;
 mod ipc;
+mod keys;
+mod lastfm;
 mod loader;
 #[cfg(target_os = "linux")]
 mod mpris;
 mod lyrics;
 mod login;
 mod notify;
+mod palette;
 #[cfg(target_os = "linux")]
 mod pcm;
 mod prefetch;
+mod rawlist;
 mod scrobble;
 mod settings;
+mod sponsor;
 mod theme;
 mod tray;
 mod ui;
 mod views;
 mod vis;
+mod visualizer;
 mod winamp;
 
 use std::collections::{HashMap, HashSet};
 use std::hash::BuildHasher;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, vec2};
 use libmpv2::Mpv;
@@ -59,53 +67,71 @@ fn shown_in_library(p: &MusicPlaylistItem) -> bool {
 }
 
 pub enum Msg {
-    Search(Found),
-    List(List),
-    Artist(MusicArtist),
-    Lyrics(String, lyrics::Lyrics),
-    Library(Vec<MusicPlaylistItem>, Vec<AlbumItem>),
-    Liked(Vec<TrackItem>),
+    Wake,
+    StreamReady(String),
+    Search(u64, Found),
+    List(u64, List),
+    ListMore(u64, String, Vec<TrackItem>),
+    Artist(u64, MusicArtist),
+    Lyrics(u64, String, lyrics::Lyrics),
+    Library(u64, Vec<MusicPlaylistItem>, Vec<AlbumItem>),
+    Liked(u64, Vec<TrackItem>),
     NewAlbums(Vec<AlbumItem>),
     /// Home shelves, and whether YouTube answered as to a guest (a dropped session).
-    Home(Vec<home::Shelf>, bool),
+    Home(u64, Vec<home::Shelf>, bool),
+    HomeMore(u64, Vec<home::Shelf>),
     /// "Most replayed" heat for a song (None: it has none, or the request failed).
     Heat(String, Option<heat::Heat>),
     /// The login was re-read from the browser at startup.
-    Refreshed,
+    Refreshed(u64),
     /// More tracks for the running radio.
-    Radio(Vec<TrackItem>),
+    Radio(u64, Vec<TrackItem>),
+    RadioError(u64, String),
     /// A radio (playlist / artist) to start playing now.
-    RadioStart(Vec<TrackItem>),
+    RadioStart(u64, Vec<TrackItem>),
     /// A library write finished; show the note and refresh the library.
     Edited(String),
     /// Login worked; Some(browser) when it came from a browser import.
-    LoggedIn(Option<String>),
+    LoggedIn(u64, Option<String>),
     /// Browsers with a YouTube session: (browser id, cookies).
     LoginScan(Vec<(String, String)>),
     /// Waiting for a browser sign-in: the session's cookies once it appears.
     LoginPoll(Option<String>),
-    Account(Option<login::Account>),
+    Account(u64, Option<login::Account>),
     /// Background work finished with nothing to show.
     Quiet,
     /// (playlist id, (videoId, setVideoId) pairs in playlist order).
     SetIds(String, Vec<(String, String)>),
     /// `yt-dlp --version` output.
     YtDlp(String),
+    Loudness(String, Option<f32>),
+    Sponsor(String, Vec<sponsor::Segment>),
+    Follow(Sender<String>),
+    LastFmToken(Result<String, String>),
+    LastFmSession(Result<(String, String), String>),
     Error(String),
     Media(MediaControlEvent),
     /// A command from `ytmfast <verb>` and where to send the answer.
     Ipc(String, Sender<String>),
     /// Start a radio from this track (opened from a link).
-    PlayRadio(TrackItem),
+    PlayRadio(u64, TrackItem),
+    TrackHydrated(String, TrackItem),
     /// Play these tracks now (a playlist opened from a link).
-    PlayNow(Vec<TrackItem>),
-    /// The music video found for the current track (None: nothing found).
-    VideoFound(Option<TrackItem>),
-    /// (track id, direct video stream URL) for the video view.
-    VideoUrl(String, Option<String>),
+    PlayNow(u64, Vec<TrackItem>),
+    PlayAppend(u64, Vec<TrackItem>),
+    PlayNextBatch(u64, Vec<TrackItem>),
+    /// (origin track id, found alternate track, enable video view)
+    VideoFound(String, Option<TrackItem>),
+    AltTrackFound(String, Option<TrackItem>, bool),
+    /// (g, track id, direct video stream URL) for the video view.
+    VideoUrl(u64, String, Option<String>),
     /// Skin download finished (file name or error).
     SkinReady(Result<String, String>),
     Tray(tray::TrayCmd),
+    #[cfg(target_os = "linux")]
+    PwAvailable(bool),
+    #[cfg(target_os = "linux")]
+    PwTap(Option<pcm::PwTap>),
 }
 
 #[derive(PartialEq, Clone, Copy, Debug)]
@@ -172,6 +198,7 @@ enum Act {
     ClearQueue,
     Playlist(String, String),
     Album(String, String),
+    PlayList(String, String, bool),
     Artist(String),
     Liked,
     Go(View),
@@ -202,16 +229,49 @@ enum Act {
     DownloadSkin(usize),
     /// Look up the music video of the playing track and switch to it.
     FindVideo,
+    SwitchAudioVideo,
+    BatchEnqueue(Vec<TrackItem>),
+    BatchPlayNext(Vec<TrackItem>),
+    BatchAddTo(String, Vec<TrackItem>),
+    BatchRemove(Vec<(usize, TrackItem)>),
+    PlayListNext(String, String, bool),
+    EnqueueList(String, String, bool),
+    Undo,
+    SleepTimer(Option<u32>),
+    SleepEndTrack,
+    LastFmStartAuth,
+    LastFmCompleteAuth,
+    LastFmDisconnect,
+    Toast(&'static str),
     Quit,
+}
+
+#[derive(Clone)]
+enum UndoAction {
+    QueueRestore(Vec<TrackItem>, i64),
+    PlaylistRestore(String, TrackItem),
+}
+
+struct SummaryCache {
+    ver: u64,
+    all: bool,
+    play_count: u64,
+    mins: u64,
+    artists: Vec<(String, usize)>,
+    tracks: Vec<TrackItem>,
 }
 
 #[derive(Default)]
 struct Player {
     pos: i64,
     paused: bool,
+    muted: bool,
     time: f64,
     dur: f64,
     vol: f64,
+    kbps: f64,
+    khz: i64,
+    stereo: bool,
 }
 
 struct App {
@@ -236,6 +296,8 @@ struct App {
     pw: Option<pcm::PwTap>,
     #[cfg(target_os = "linux")]
     pw_ok: bool,
+    #[cfg(target_os = "linux")]
+    pw_starting: bool,
     pw_retry: f64,
     /// Latest audio-tap samples (empty when no new frame arrived).
     pcm: Vec<f32>,
@@ -269,11 +331,34 @@ struct App {
     list: Rc<List>,
     artist: Option<Rc<MusicArtist>>,
     /// (track id, lyrics) — None body = still loading or none available.
-    lyrics: Option<(String, Option<lyrics::Lyrics>)>,
-    /// Lyrics timing nudge for one track: (track id, seconds; positive shows lines earlier).
+    lyrics: Option<(String, Option<Rc<lyrics::Lyrics>>)>,
+    /// Lyrics timing nudge for one track: persisted per track id.
     lyrics_offset: (String, f64),
+    lyrics_offsets: HashMap<String, f64>,
     /// Lyrics side panel (the full-window view is View::Lyrics).
     lyrics_panel: bool,
+    base_gain_db: f64,
+    track_loudness: HashMap<String, Option<f32>>,
+    sponsor: Option<(String, Vec<sponsor::Segment>)>,
+    sponsor_skipped: HashSet<String>,
+    sleep_until: Option<Instant>,
+    sleep_end_track: bool,
+    discord: discord::Rpc,
+    followers: Vec<Sender<String>>,
+    last_follow: String,
+    recording_key: Option<keys::Action>,
+    palette: palette::State,
+    list_filter: String,
+    list_filter_open: bool,
+    focus_list_filter: bool,
+    selected: HashSet<usize>,
+    sel_anchor: Option<usize>,
+    recent_searches: Vec<String>,
+    undo: Option<UndoAction>,
+    video_alt: Option<(String, TrackItem)>,
+    lastfm_pending_token: Option<String>,
+    eq_preset_name: String,
+    dynamic_accent: Option<Color32>,
     /// Theme change reveal (screenshot of the old colours).
     transition: theme::Transition,
     reveal_theme: bool,
@@ -281,8 +366,6 @@ struct App {
     fader: Option<crossfade::Fader>,
     /// Resolves the next song's stream while the current one plays (skips start at once).
     prefetch: Option<prefetch::Prefetch>,
-    /// Last song handed to `prefetch`.
-    prefetched: String,
     /// What the loudness-following equalizer last got (see audio::update_eq).
     eq_sent: String,
     /// Crossfade in progress for the interface: (0..1, outgoing queue position).
@@ -311,7 +394,30 @@ struct App {
     radio_on: bool,
     radio_busy: bool,
     history: Vec<Played>,
-    recorded: i64,
+    history_ver: u64,
+    play_seq: u64,
+    recorded_seq: u64,
+    last_time: f64,
+    auth_gen: Arc<AtomicU64>,
+    search_gen: u64,
+    list_gen: u64,
+    artist_gen: u64,
+    radio_gen: u64,
+    lyrics_gen: u64,
+    video_gen: u64,
+    home_gen: u64,
+    play_gen: u64,
+    settings_gen: u64,
+    promoted: Option<(usize, String)>,
+    pending_seek: Option<(i64, f64)>,
+    hover_prefetch: Option<(String, f64, bool)>,
+    session_dirty_since: Option<Instant>,
+    last_heap_trim: Option<Instant>,
+    cached_recent: (u64, Vec<TrackItem>),
+    cached_summary: Option<SummaryCache>,
+    cached_devices: Option<(Instant, Vec<(String, String)>)>,
+    cached_themes: Option<(Instant, Vec<String>)>,
+    cached_skins: Option<(Instant, Vec<String>)>,
     /// Track last announced (notification, ListenBrainz "playing now"), so a reopened window or a
     /// pause doesn't announce it again.
     announced: String,
@@ -468,10 +574,35 @@ fn yt_url(t: &TrackItem) -> String {
     format!("https://music.youtube.com/watch?v={}", t.id)
 }
 
+fn m3u_memory(tracks: &[TrackItem]) -> String {
+    let mut s = String::from("memory://#EXTM3U\n");
+    for t in tracks {
+        s.push_str(&yt_url(t).replace(['\r', '\n'], ""));
+        s.push('\n');
+    }
+    s
+}
+
+fn placeholder_track(id: &str) -> TrackItem {
+    serde_json::from_value(json!({
+        "id": id,
+        "name": id,
+        "duration": null,
+        "cover": [],
+        "artists": [],
+        "artist_id": null,
+        "album": null,
+        "view_count": null,
+        "track_type": "track",
+        "track_nr": null,
+        "by_va": false,
+    }))
+    .expect("placeholder track")
+}
+
 impl App {
     /// `cc`: the first window, or None to start headless in the tray (`--tray`).
-    fn new(cc: Option<&eframe::CreationContext>) -> Self {
-        let s = Settings::load();
+    fn new(cc: Option<&eframe::CreationContext>, s: Settings, mini: bool) -> Self {
         if settings::valid_proxy(s.proxy.trim()) {
             // SAFETY: still single-threaded here; reqwest (rustypipe) reads these when it builds its client.
             unsafe {
@@ -506,31 +637,10 @@ impl App {
         };
 
         let volume = s.volume;
-        let mpv = Mpv::with_initializer(|i| {
-            i.set_property("vid", "no")?;
-            i.set_property("vo", "libmpv")?;
-            i.set_property("ytdl", "yes")?;
-            i.set_property("prefetch-playlist", "yes")?;
-            i.set_property("idle", "yes")?;
-            i.set_property("audio-client-name", "ytmfast")?;
-            // mpv's own yt-dlp hook uses the copy the package ships, when there is one (Windows,
-            // macOS). The path goes into a comma / equals separated list: only a plain one.
-            let ytdlp = settings::ytdlp();
-            if ytdlp.components().count() > 1 && !ytdlp.to_string_lossy().contains([',', '=']) {
-                i.set_property("script-opts", format!("ytdl_hook-ytdl_path={}", ytdlp.display()))?;
-            }
-            // Built-in Lua scripts each run their own interpreter thread; only ytdl_hook is used.
-            for (k, v) in [("osc", "no"), ("load-stats-overlay", "no"), ("load-console", "no"), ("load-auto-profiles", "no"), ("load-select", "no"), ("load-positioning", "no"), ("load-commands", "no"), ("input-default-bindings", "no"), ("input-vo-keyboard", "no")] {
-                i.set_property(k, v).ok();
-            }
-            i.set_property("volume", volume)?;
-            // Video view: hardware decoding when available; letterbox bars stay black.
-            i.set_property("hwdec", "auto-safe")?;
-            Ok(())
-        })
-        .expect("libmpv");
+        let mpv = audio::init_mpv("ytmfast", Some(volume), true).expect("libmpv");
         // Lives for the whole process; the render context borrows it for 'static.
         let mpv: &'static Mpv = Box::leak(Box::new(mpv));
+        audio::refresh_ytdlp_cookies();
         audio::apply(mpv, &s);
 
         let (tx, rx) = channel();
@@ -583,7 +693,11 @@ impl App {
 
         let cache: LibraryCache = settings::read_json(&LibraryCache::path()).unwrap_or_default();
         let history: Vec<Played> = settings::read_json(&settings::history_path()).unwrap_or_default();
+        let recent_searches: Vec<String> = settings::read_json(&settings::searches_path()).unwrap_or_default();
+        let lyrics_offsets: HashMap<String, f64> = settings::read_json(&settings::lyrics_offsets_path()).unwrap_or_default();
         let logged_in = settings::cookie_file().exists();
+        scrobble::flush_queue(&s);
+        let prefetch = prefetch::Prefetch::start(mpv, &s, tx.clone(), waker.clone());
         let mut app = Self {
             ctx: cc.map_or_else(egui::Context::default, |cc| cc.egui_ctx.clone()),
             waker,
@@ -601,7 +715,9 @@ impl App {
             #[cfg(target_os = "linux")]
             pw: None,
             #[cfg(target_os = "linux")]
-            pw_ok: pcm::available(),
+            pw_ok: false,
+            #[cfg(target_os = "linux")]
+            pw_starting: false,
             pw_retry: f64::NEG_INFINITY,
             pcm: vec![],
             bars: [0.0; 19],
@@ -628,12 +744,34 @@ impl App {
             artist: None,
             lyrics: None,
             lyrics_offset: Default::default(),
+            lyrics_offsets,
             lyrics_panel: false,
+            base_gain_db: 0.0,
+            track_loudness: HashMap::new(),
+            sponsor: None,
+            sponsor_skipped: HashSet::new(),
+            sleep_until: None,
+            sleep_end_track: false,
+            discord: discord::Rpc::new(),
+            followers: Vec::new(),
+            last_follow: String::new(),
+            recording_key: None,
+            palette: palette::State::default(),
+            list_filter: String::new(),
+            list_filter_open: false,
+            focus_list_filter: false,
+            selected: HashSet::new(),
+            sel_anchor: None,
+            recent_searches,
+            undo: None,
+            video_alt: None,
+            lastfm_pending_token: None,
+            eq_preset_name: "Plano".into(),
+            dynamic_accent: None,
             transition: Default::default(),
             reveal_theme: false,
             fader: None,
-            prefetch: prefetch::Prefetch::start(mpv),
-            prefetched: String::new(),
+            prefetch,
             eq_sent: String::new(),
             xfade: None,
             images_trimmed: 0.0,
@@ -641,7 +779,7 @@ impl App {
             renewed_at: None,
             heat: None,
             window_trimmed: false,
-            liked: cache.liked.iter().map(|t| t.id.clone()).collect(),
+            liked: if logged_in { cache.liked.iter().map(|t| t.id.clone()).collect() } else { Default::default() },
             liked_tracks: if logged_in { cache.liked } else { vec![] },
             lib: if logged_in { (cache.playlists.into_iter().filter(shown_in_library).collect(), cache.albums) } else { Default::default() },
             new_albums: cache.new_albums,
@@ -652,13 +790,36 @@ impl App {
             radio_on: false,
             radio_busy: false,
             history,
-            recorded: -1,
+            history_ver: 1,
+            play_seq: 1,
+            recorded_seq: 0,
+            last_time: 0.0,
+            auth_gen: Arc::new(AtomicU64::new(1)),
+            search_gen: 0,
+            list_gen: 0,
+            artist_gen: 0,
+            radio_gen: 0,
+            lyrics_gen: 0,
+            video_gen: 0,
+            home_gen: 0,
+            play_gen: 0,
+            settings_gen: 0,
+            promoted: None,
+            pending_seek: None,
+            hover_prefetch: None,
+            session_dirty_since: None,
+            last_heap_trim: None,
+            cached_recent: (0, vec![]),
+            cached_summary: None,
+            cached_devices: None,
+            cached_themes: None,
+            cached_skins: None,
             announced: String::new(),
             queue_tab: 0,
             cookie_path: String::new(),
             new_playlist: None,
             confirm_delete: false,
-            mini: false,
+            mini,
             full_size: vec2(1200.0, 760.0),
             sidebar_open: true,
             show_shortcuts: false,
@@ -699,6 +860,15 @@ impl App {
                 waker.wake();
             });
         }
+        #[cfg(target_os = "linux")]
+        {
+            let (tx, waker) = (app.tx.clone(), app.waker.clone());
+            std::thread::spawn(move || {
+                let ok = pcm::available();
+                tx.send(Msg::PwAvailable(ok)).ok();
+                waker.wake();
+            });
+        }
         if app.logged_in {
             app.fetch_account();
         }
@@ -723,7 +893,7 @@ impl App {
         egui_extras::install_image_loaders(&ctx);
         ctx.add_bytes_loader(Arc::new(loader::DiskLoader::new(settings::cache_dir().join("art"))));
         ui::setup_fonts(&ctx);
-        ctx.set_zoom_factor(self.s.zoom);
+        ctx.set_zoom_factor(if self.mini { 1.0 } else { self.s.zoom });
         self.waker.set(Some(ctx.clone()));
         self.ctx = ctx;
         self.gpa = cc.get_proc_address.clone();
@@ -753,7 +923,12 @@ impl App {
             page_out_code();
         }
         loop {
-            match self.rx.recv_timeout(Duration::from_millis(250)) {
+            let wait = if self.fader.as_ref().is_some_and(|f| f.active()) {
+                Duration::from_millis(50)
+            } else {
+                Duration::from_millis(250)
+            };
+            match self.rx.recv_timeout(wait) {
                 Ok(msg) => self.handle(msg),
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
                 Err(_) => return false,
@@ -777,26 +952,50 @@ impl App {
         self.pl = Player {
             pos: m.get_property("playlist-pos").unwrap_or(-1),
             paused: m.get_property("pause").unwrap_or(true),
+            muted: m.get_property("mute").unwrap_or(false),
             time: m.get_property("time-pos").unwrap_or(0.0),
             dur: m.get_property("duration").unwrap_or(0.0),
             vol: m.get_property("volume").unwrap_or(100.0),
+            kbps: if self.mini { m.get_property("audio-bitrate").unwrap_or(0.0) } else { 0.0 },
+            khz: if self.mini { m.get_property("audio-params/samplerate").unwrap_or(0) } else { 0 },
+            stereo: if self.mini { m.get_property::<i64>("audio-params/channel-count").unwrap_or(2) >= 2 } else { true },
         };
+        if let Some((target_pos, target_time)) = self.pending_seek
+            && self.pl.pos == target_pos
+            && self.pl.dur > 0.0
+        {
+            self.pending_seek = None;
+            m.command("seek", &[&format!("{target_time:.1}"), "absolute"]).ok();
+            self.pl.time = target_time;
+        }
+        if self.s.repeat == Repeat::One && self.pl.pos >= 0 && self.last_time > 10.0 && self.pl.time < 3.0 {
+            self.play_seq += 1;
+            self.announced.clear();
+        }
+        self.last_time = self.pl.time;
         self.crossfade();
         self.sync_os();
-        // The song after this one, resolved in the background (also when a radio fills the queue later).
-        if let (Some(p), Some(next)) = (&self.prefetch, usize::try_from(self.pl.pos).ok().and_then(|i| self.queue.get(i + 1)))
-            && self.prefetched != next.id
-        {
-            self.prefetched = next.id.clone();
-            p.want(&self.s, &next.id);
+        // Windowed prefetch ahead and behind: [pos+1, pos+2, pos-1].
+        if let (Some(p), Some(pos)) = (&self.prefetch, usize::try_from(self.pl.pos).ok()) {
+            for idx in [pos + 1, pos + 2].into_iter().chain(pos.checked_sub(1)) {
+                if let Some(t) = self.queue.get(idx) {
+                    p.want(&self.s, &t.id, self.logged_in);
+                }
+            }
+        }
+        if self.session_dirty_since.is_some_and(|t| t.elapsed() >= Duration::from_secs(2)) {
+            self.session_dirty_since = None;
+            self.save_session_async();
         }
         if self.s.eq_on && self.s.eq_loudness && !audio::update_eq(self.mpv, &self.s, self.pl.vol, &mut self.eq_sent) {
-            audio::apply(self.mpv, &self.s);
+            self.eq_sent.clear();
+            audio::apply_dsp(self.mpv, &self.s, self.pl.vol);
         }
         #[cfg(target_os = "linux")]
         if let Some(c) = self.controls.as_mut() {
             c.set_position(self.pl.time);
             c.set_volume(self.pl.vol / 100.0);
+            c.set_rate(self.s.speed);
         }
         self.record_history();
 
@@ -864,9 +1063,10 @@ impl App {
     /// Name, handle and photo of the signed-in account, for the avatar menu.
     fn fetch_account(&self) {
         let q = self.rp.query().authenticated();
+        let g = self.auth_gen.load(Ordering::SeqCst);
         self.spawn(async move {
             let txt = q.raw(ClientType::DesktopMusic, "account/account_menu", &json!({})).await?;
-            Ok(Msg::Account(login::parse_account(&serde_json::from_str(&txt).unwrap_or_default())))
+            Ok(Msg::Account(g, login::parse_account(&serde_json::from_str(&txt).unwrap_or_default())))
         });
     }
 
@@ -874,16 +1074,27 @@ impl App {
     /// Nothing is written unless YouTube accepts them.
     fn login_with(&self, cookies: String, browser: Option<String>, quiet: bool) {
         let rp = self.rp.clone();
+        let auth_gen = self.auth_gen.clone();
+        let g = auth_gen.load(Ordering::SeqCst);
         self.spawn(async move {
+            if auth_gen.load(Ordering::SeqCst) != g {
+                return Ok(Msg::Quiet);
+            }
             rp.user_auth_set_cookie_txt(&cookies).await?;
+            if auth_gen.load(Ordering::SeqCst) != g {
+                return Ok(Msg::Quiet);
+            }
             store_cookies(&cookies);
-            Ok(if quiet { Msg::Refreshed } else { Msg::LoggedIn(browser) })
+            audio::refresh_ytdlp_cookies();
+            Ok(if quiet { Msg::Refreshed(g) } else { Msg::LoggedIn(g, browser) })
         });
     }
 
     /// Imports the login from a browser. `quiet` = startup refresh: failures stay silent.
     fn login_from_browser(&self, browser: String, quiet: bool) {
         let rp = self.rp.clone();
+        let auth_gen = self.auth_gen.clone();
+        let g = auth_gen.load(Ordering::SeqCst);
         self.spawn(async move {
             let id = browser.clone();
             let imported = tokio::task::spawn_blocking(move || login::import(&id)).await.unwrap_or_else(|e| Err(e.to_string()));
@@ -892,26 +1103,89 @@ impl App {
                 Err(_) if quiet => return Ok(Msg::Quiet),
                 Err(e) => return Ok(Msg::Error(e)),
             };
+            if auth_gen.load(Ordering::SeqCst) != g {
+                return Ok(Msg::Quiet);
+            }
             match rp.user_auth_set_cookie_txt(&cookies).await {
                 Ok(()) => {}
                 Err(_) if quiet => return Ok(Msg::Quiet),
                 Err(e) => return Err(e),
             }
+            if auth_gen.load(Ordering::SeqCst) != g {
+                return Ok(Msg::Quiet);
+            }
             store_cookies(&cookies);
-            Ok(if quiet { Msg::Refreshed } else { Msg::LoggedIn(Some(browser)) })
+            audio::refresh_ytdlp_cookies();
+            Ok(if quiet { Msg::Refreshed(g) } else { Msg::LoggedIn(g, Some(browser)) })
         });
     }
 
     /// Plays a YouTube / YouTube Music link: a track starts a radio, a playlist plays in order.
     fn play_link(&mut self, url: &str) -> Result<(), String> {
         let q = self.q();
-        match ipc::parse_link(url).ok_or(tr("link não reconhecido"))? {
-            ipc::Link::Track(id) => self.spawn(async move { Ok(Msg::PlayRadio(music_details(&q, &id).await?.track)) }),
-            ipc::Link::Playlist(id) => self.spawn(async move {
-                let mut pl = q.music_playlist(&id).await?;
-                pl.tracks.extend_limit(&q, 2000).await?;
-                Ok(Msg::PlayNow(pl.tracks.items))
-            }),
+        let link = ipc::parse_link(url).ok_or(tr("link não reconhecido"))?;
+        match link {
+            ipc::Link::Track(id) => {
+                // Start playback immediately with a placeholder while metadata & radio load in parallel.
+                let placeholder = placeholder_track(&id);
+                self.play(vec![placeholder], 0);
+                self.radio_on = true;
+                self.radio_busy = true;
+                let rgen = self.radio_gen;
+                let q2 = q.clone();
+                let id2 = id.clone();
+                self.spawn(async move {
+                    if let Ok(d) = music_details(&q2, &id2).await {
+                        Ok(Msg::TrackHydrated(id2, d.track))
+                    } else {
+                        Ok(Msg::Quiet)
+                    }
+                });
+                self.spawn(async move {
+                    match q.music_radio_track(&id).await {
+                        Ok(r) => Ok(Msg::Radio(rgen, r.items)),
+                        Err(e) => Ok(Msg::RadioError(rgen, e.to_string())),
+                    }
+                });
+                return Ok(());
+            }
+            ipc::Link::Playlist(id) => {
+                self.play_gen += 1;
+                let g = self.play_gen;
+                let (tx, waker) = (self.tx.clone(), self.waker.clone());
+                self.spawn(async move {
+                    let mut pl = match q.music_playlist(&id).await {
+                        Ok(p) => p,
+                        Err(e) => {
+                            let mut first = true;
+                            rawlist::load(&q, &id, 2000, |_, tracks| {
+                                let sent = if std::mem::take(&mut first) { tx.send(Msg::PlayNow(g, tracks)) } else { tx.send(Msg::PlayAppend(g, tracks)) };
+                                waker.wake();
+                                sent.is_ok()
+                            })
+                            .await
+                            .map_err(|_| e)?;
+                            return Ok(Msg::Quiet);
+                        }
+                    };
+                    let first = std::mem::take(&mut pl.tracks.items);
+                    let mut seen = first.len();
+                    tx.send(Msg::PlayNow(g, first)).ok();
+                    waker.wake();
+                    while seen < 2000 && pl.tracks.ctoken.is_some() {
+                        if pl.tracks.extend(&q).await.is_err() || pl.tracks.items.is_empty() {
+                            break;
+                        }
+                        let more = std::mem::take(&mut pl.tracks.items);
+                        seen += more.len();
+                        if tx.send(Msg::PlayAppend(g, more)).is_err() {
+                            break;
+                        }
+                        waker.wake();
+                    }
+                    Ok(Msg::Quiet)
+                });
+            }
         }
         self.status = tr("Abrindo link…").into();
         Ok(())
@@ -1021,49 +1295,75 @@ impl App {
         self.query = s.query;
         self.shown_at = self.now();
         self.confirm_delete = false;
+        self.drag = None;
     }
 
     fn go(&mut self, v: View) {
         if v != self.view {
             self.back.push(self.snap());
-            self.back.truncate(50);
+            if self.back.len() > 50 {
+                let drop_n = self.back.len() - 50;
+                self.back.drain(..drop_n);
+            }
             self.fwd.clear();
         }
         self.view = v;
         self.shown_at = self.now();
         self.confirm_delete = false;
         self.vis_full = false;
+        self.drag = None;
     }
 
     /// Like `go`, but always records history (page content changed under the same view).
     fn go_new(&mut self, v: View) {
         self.back.push(self.snap());
+        if self.back.len() > 50 {
+            let drop_n = self.back.len() - 50;
+            self.back.drain(..drop_n);
+        }
         self.fwd.clear();
         self.view = v;
         self.shown_at = self.now();
         self.confirm_delete = false;
+        self.vis_full = false;
+        self.drag = None;
     }
 
     // ---- loading ----
 
     fn load_home(&mut self) {
         let q = self.q();
+        self.home_gen += 1;
+        let g = self.home_gen;
+        let (tx, waker) = (self.tx.clone(), self.waker.clone());
         // Home falls back to the local shelves when this fails: no error toast.
         self.home_loaded = self.ctx.input(|i| i.time);
-        self.spawn(async move { Ok(home::fetch(&q).await.map_or(Msg::Home(vec![], false), |(h, guest)| Msg::Home(h, guest))) });
+        self.spawn(async move {
+            let res = home::fetch_stream(&q, |shelves, guest, first| {
+                let msg = if first { Msg::Home(g, shelves, guest) } else { Msg::HomeMore(g, shelves) };
+                tx.send(msg).ok();
+                waker.wake();
+            })
+            .await;
+            if res.is_err() {
+                return Ok(Msg::Home(g, vec![], false));
+            }
+            Ok(Msg::Quiet)
+        });
     }
 
     fn load_library(&self) {
         let q = self.q();
+        let g = self.auth_gen.load(Ordering::SeqCst);
         self.spawn(async move {
             let (p, a) = tokio::join!(q.music_saved_playlists(), q.music_saved_albums());
-            Ok(Msg::Library(p?.items, a?.items))
+            Ok(Msg::Library(g, p?.items, a?.items))
         });
         let q = self.q();
         self.spawn(async move {
             let mut pl = q.music_liked_tracks().await?;
             pl.tracks.extend_limit(&q, 5000).await?;
-            Ok(Msg::Liked(pl.tracks.items))
+            Ok(Msg::Liked(g, pl.tracks.items))
         });
     }
 
@@ -1074,11 +1374,13 @@ impl App {
             liked: self.liked_tracks.clone(),
             new_albums: self.new_albums.clone(),
         };
-        write_json(&LibraryCache::path(), &c);
+        std::thread::spawn(move || write_json(&LibraryCache::path(), &c));
     }
 
     fn search(&mut self) {
-        let (q, text) = (self.rp.query(), self.query.trim().to_string());
+        self.search_gen += 1;
+        let g = self.search_gen;
+        let (q, text) = (self.q(), self.query.trim().to_string());
         self.status = tr("Buscando…").into();
         self.found = Default::default();
         self.go_new(View::Results);
@@ -1090,7 +1392,7 @@ impl App {
                 q.music_search_artists(&text),
             );
             // The songs are what matters: only their failure is an error; the rest shows what came.
-            Ok(Msg::Search(Found {
+            Ok(Msg::Search(g, Found {
                 tracks: t?.items.items,
                 albums: a.map(|r| r.items.items).unwrap_or_default(),
                 playlists: p.map(|r| r.items.items).unwrap_or_default(),
@@ -1104,39 +1406,139 @@ impl App {
         if id == LIKED_ID {
             return self.show_liked();
         }
+        self.list_gen += 1;
+        let g = self.list_gen;
         let q = self.q();
+        let (tx, waker) = (self.tx.clone(), self.waker.clone());
         self.status = tf!("Carregando {}…", name);
         // Auto playlists (mixes, "New Episodes": ids starting with RD) only open as radios.
         let mix_cover = id.starts_with("RD").then(|| self.lib.0.iter().find(|p| p.id == id).map(|p| p.thumbnail.clone()).unwrap_or_default());
         self.spawn(async move {
-            let result: Result<List, Error> = async {
+            let result: Result<(), Error> = async {
                 if album {
                     let mut a = q.music_album(&id).await?;
                     // Album tracks come without covers.
                     for t in a.tracks.iter_mut().filter(|t| t.cover.is_empty()) {
                         t.cover = a.cover.clone();
                     }
-                    return Ok(List { id, kind: ListKind::Album, title: a.name, cover: a.cover, tracks: a.tracks, radio_id: a.playlist_id, set_ids: vec![] });
+                    tx.send(Msg::List(g, List { id, kind: ListKind::Album, title: a.name, cover: a.cover, tracks: a.tracks, radio_id: a.playlist_id, set_ids: vec![] })).ok();
+                    waker.wake();
+                    return Ok(());
                 }
                 if let Some(cover) = mix_cover {
                     let tracks = q.music_radio(&id).await?.items;
-                    return Ok(List { id, kind: ListKind::Playlist, title: name.clone(), cover, tracks, radio_id: None, set_ids: vec![] });
+                    tx.send(Msg::List(g, List { id, kind: ListKind::Playlist, title: name.clone(), cover, tracks, radio_id: None, set_ids: vec![] })).ok();
+                    waker.wake();
+                    return Ok(());
                 }
-                let mut pl = q.music_playlist(&id).await?;
-                // ponytail: caps huge playlists at 2000 tracks, page lazily on scroll if that bites
-                pl.tracks.extend_limit(&q, 2000).await?;
-                Ok(List { radio_id: Some(id.clone()), id, kind: ListKind::Playlist, title: pl.name, cover: pl.thumbnail, tracks: pl.tracks.items, set_ids: vec![] })
+                let mut pl = match q.music_playlist(&id).await {
+                    Ok(p) => p,
+                    Err(e) => {
+                        // rustypipe can't read some pages YouTube serves; read the raw one instead.
+                        let (tx2, waker2, id2) = (tx.clone(), waker.clone(), id.clone());
+                        let mut head = None;
+                        rawlist::load(&q, &id, 2000, |h, tracks| {
+                            let sent = match h {
+                                Some(h) => {
+                                    head = Some(());
+                                    tx2.send(Msg::List(g, List { radio_id: Some(id2.clone()), id: id2.clone(), kind: ListKind::Playlist, title: if h.name.is_empty() { name.clone() } else { h.name }, cover: h.cover, tracks, set_ids: vec![] }))
+                                }
+                                None => tx2.send(Msg::ListMore(g, id2.clone(), tracks)),
+                            };
+                            waker2.wake();
+                            sent.is_ok()
+                        })
+                        .await
+                        .map_err(|_| e)?;
+                        return head.map(|_| ()).ok_or_else(|| Error::Extraction(rustypipe::error::ExtractionError::NotFound { id: id.clone(), msg: "no tracks".into() }));
+                    }
+                };
+                let first = std::mem::take(&mut pl.tracks.items);
+                let mut seen = first.len();
+                tx.send(Msg::List(g, List { radio_id: Some(id.clone()), id: id.clone(), kind: ListKind::Playlist, title: pl.name, cover: pl.thumbnail, tracks: first, set_ids: vec![] })).ok();
+                waker.wake();
+                while seen < 2000 && pl.tracks.ctoken.is_some() {
+                    if pl.tracks.extend(&q).await.is_err() || pl.tracks.items.is_empty() {
+                        break;
+                    }
+                    let more = std::mem::take(&mut pl.tracks.items);
+                    seen += more.len();
+                    if tx.send(Msg::ListMore(g, id.clone(), more)).is_err() {
+                        break;
+                    }
+                    waker.wake();
+                }
+                Ok(())
             }
             .await;
             // Say what failed; the raw YouTube error alone means nothing to the user.
-            Ok(result.map(Msg::List).unwrap_or_else(|e| Msg::Error(tf!("Não consegui abrir \"{}\" ({})", name, e))))
+            match result {
+                Ok(()) => Ok(Msg::Quiet),
+                Err(e) => Ok(Msg::Error(tf!("Não consegui abrir \"{}\" ({})", name, e))),
+            }
+        });
+    }
+
+    fn play_list_now(&mut self, id: String, name: String, album: bool) {
+        if id == LIKED_ID {
+            return self.play(self.liked_tracks.clone(), 0);
+        }
+        let q = self.q();
+        self.play_gen += 1;
+        let g = self.play_gen;
+        let (tx, waker) = (self.tx.clone(), self.waker.clone());
+        self.status = tf!("Carregando {}…", name);
+        let is_mix = id.starts_with("RD");
+        self.spawn(async move {
+            if album {
+                let mut a = q.music_album(&id).await?;
+                for t in a.tracks.iter_mut().filter(|t| t.cover.is_empty()) {
+                    t.cover = a.cover.clone();
+                }
+                return Ok(Msg::PlayNow(g, a.tracks));
+            }
+            if is_mix {
+                return Ok(Msg::PlayNow(g, q.music_radio(&id).await?.items));
+            }
+            let mut pl = match q.music_playlist(&id).await {
+                Ok(p) => p,
+                Err(e) => {
+                    let mut first = true;
+                    rawlist::load(&q, &id, 2000, |_, tracks| {
+                        let sent = if std::mem::take(&mut first) { tx.send(Msg::PlayNow(g, tracks)) } else { tx.send(Msg::PlayAppend(g, tracks)) };
+                        waker.wake();
+                        sent.is_ok()
+                    })
+                    .await
+                    .map_err(|_| e)?;
+                    return Ok(Msg::Quiet);
+                }
+            };
+            let first = std::mem::take(&mut pl.tracks.items);
+            let mut seen = first.len();
+            tx.send(Msg::PlayNow(g, first)).ok();
+            waker.wake();
+            while seen < 2000 && pl.tracks.ctoken.is_some() {
+                if pl.tracks.extend(&q).await.is_err() || pl.tracks.items.is_empty() {
+                    break;
+                }
+                let more = std::mem::take(&mut pl.tracks.items);
+                seen += more.len();
+                if tx.send(Msg::PlayAppend(g, more)).is_err() {
+                    break;
+                }
+                waker.wake();
+            }
+            Ok(Msg::Quiet)
         });
     }
 
     fn open_artist(&mut self, id: String) {
+        self.artist_gen += 1;
+        let g = self.artist_gen;
         let q = self.q();
         self.status = tr("Carregando artista…").into();
-        self.spawn(async move { Ok(Msg::Artist(q.music_artist(&id, false).await?)) });
+        self.spawn(async move { Ok(Msg::Artist(g, q.music_artist(&id, false).await?)) });
     }
 
     fn show_liked(&mut self) {
@@ -1158,11 +1560,13 @@ impl App {
         if self.lyrics.as_ref().is_some_and(|(id, _)| *id == t.id) {
             return;
         }
+        self.lyrics_gen += 1;
+        let g = self.lyrics_gen;
         self.lyrics = Some((t.id.clone(), None));
         // Lyrics are public: no login needed (an expired one would only make this fail).
         let q = self.rp.query();
         let words = self.s.lyrics_words;
-        self.spawn(async move { Ok(Msg::Lyrics(t.id.clone(), lyrics::fetch(&q, &t, words).await)) });
+        self.spawn(async move { Ok(Msg::Lyrics(g, t.id.clone(), lyrics::fetch(&q, &t, words).await)) });
     }
 
     /// The lyrics nudge for the playing track (0 for any other).
@@ -1188,27 +1592,46 @@ impl App {
         if tracks.is_empty() {
             return;
         }
+        self.play_seq += 1;
+        self.radio_gen += 1;
+        self.radio_busy = false;
+        self.promoted = None;
+        self.pending_seek = None;
         self.unshuffled = None;
         if self.s.shuffle && tracks.len() > 1 {
-            let first = tracks.remove(start.min(tracks.len() - 1));
-            self.unshuffled = Some(tracks[start.min(tracks.len())..].to_vec());
+            let s_idx = start.min(tracks.len() - 1);
+            let first = tracks.remove(s_idx);
+            self.unshuffled = Some(tracks.clone());
             tracks = std::iter::once(first).chain(shuffled(tracks)).collect();
             start = 0;
         }
-        self.mpv.command("stop", &[]).ok();
+        start = start.min(tracks.len() - 1);
         self.queue.clear();
         self.radio_on = false;
-        self.enqueue(tracks);
+        if tracks.len() == 1 {
+            self.mpv.command("loadfile", &[&yt_url(&tracks[0]), "replace"]).ok();
+        } else {
+            self.mpv.set_property("playlist-start", start as i64).ok();
+            self.mpv.command("loadlist", &[&m3u_memory(&tracks), "replace"]).ok();
+            self.mpv.set_property("playlist-start", "auto").ok();
+        }
+        self.queue = tracks;
         self.next_end = start as i64 + 1;
-        self.mpv.command("playlist-play-index", &[&start.to_string()]).ok();
         self.mpv.set_property("pause", false).ok();
+        self.promote_next();
     }
 
     fn enqueue(&mut self, tracks: Vec<TrackItem>) {
-        for t in &tracks {
-            self.mpv.command("loadfile", &[&yt_url(t), "append"]).ok();
+        if tracks.is_empty() {
+            return;
+        }
+        if tracks.len() == 1 {
+            self.mpv.command("loadfile", &[&yt_url(&tracks[0]), "append"]).ok();
+        } else {
+            self.mpv.command("loadlist", &[&m3u_memory(&tracks), "append"]).ok();
         }
         self.queue.extend(tracks);
+        self.promote_next();
     }
 
     /// Inserts after the current track and after earlier "play next" picks.
@@ -1216,25 +1639,30 @@ impl App {
         if self.pl.pos < 0 {
             return self.play(vec![t], 0);
         }
+        self.promoted = None;
         let at = self.next_end.max(self.pl.pos + 1).min(self.queue.len() as i64);
         self.mpv.command("loadfile", &[&yt_url(&t), "insert-at", &at.to_string()]).ok();
         self.queue.insert(at as usize, t);
         self.next_end = at + 1;
+        self.promote_next();
     }
 
     fn unqueue(&mut self, i: usize) {
         if i >= self.queue.len() {
             return;
         }
+        self.promoted = None;
         self.mpv.command("playlist-remove", &[&i.to_string()]).ok();
         self.queue.remove(i);
         if (i as i64) < self.next_end {
             self.next_end -= 1;
         }
+        self.promote_next();
     }
 
     /// Replaces everything after the current track.
     fn set_upcoming(&mut self, tracks: Vec<TrackItem>) {
+        self.promoted = None;
         let keep = (self.pl.pos + 1).max(0) as usize;
         for _ in keep..self.queue.len() {
             self.mpv.command("playlist-remove", &[&keep.to_string()]).ok();
@@ -1255,9 +1683,52 @@ impl App {
             self.unshuffled = Some(upcoming.clone());
             self.set_upcoming(shuffled(upcoming));
         } else if let Some(orig) = self.unshuffled.take() {
-            let still: HashSet<&str> = upcoming.iter().map(|t| t.id.as_str()).collect();
-            let restored = orig.into_iter().filter(|t| still.contains(t.id.as_str())).collect();
+            let mut counts: HashMap<String, usize> = HashMap::new();
+            for t in &upcoming {
+                *counts.entry(t.id.clone()).or_insert(0) += 1;
+            }
+            let mut restored = Vec::with_capacity(upcoming.len());
+            for t in orig {
+                if let Some(c) = counts.get_mut(&t.id).filter(|c| **c > 0) {
+                    *c -= 1;
+                    restored.push(t);
+                }
+            }
+            for t in upcoming {
+                if let Some(c) = counts.get_mut(&t.id).filter(|c| **c > 0) {
+                    *c -= 1;
+                    restored.push(t);
+                }
+            }
             self.set_upcoming(restored);
+        }
+    }
+
+    /// Replaces the next playlist entry in mpv with its resolved direct stream URL so
+    /// `prefetch-playlist=yes` opens it before the current track hits EOF (0 ms gapless).
+    fn promote_next(&mut self) {
+        let Some(p) = &self.prefetch else { return };
+        let Some(pos) = usize::try_from(self.pl.pos).ok() else { return };
+        let next_idx = pos + 1;
+        let Some(next) = self.queue.get(next_idx) else { return };
+        if self.promoted.as_ref().is_some_and(|(idx, id)| *idx == next_idx && id == &next.id) {
+            return;
+        }
+        let Some((url, ua)) = p.get_ready(&next.id, self.s.quality) else { return };
+        if ua.contains([',', '=']) {
+            return;
+        }
+        p.register_direct(url.clone(), yt_url(next), next.id.clone());
+        let insert_idx = (next_idx + 1).to_string();
+        let ok = if ua.is_empty() {
+            self.mpv.command("loadfile", &[&url, "insert-at", &insert_idx]).is_ok()
+        } else {
+            let opt = format!("user-agent={ua}");
+            self.mpv.command("loadfile", &[&url, "insert-at", &insert_idx, &opt]).is_ok()
+        };
+        if ok {
+            self.mpv.command("playlist-remove", &[&next_idx.to_string()]).ok();
+            self.promoted = Some((next_idx, next.id.clone()));
         }
     }
 
@@ -1270,8 +1741,15 @@ impl App {
 
     fn fetch_radio(&mut self, seed: String) {
         self.radio_busy = true;
+        self.radio_gen += 1;
+        let g = self.radio_gen;
         let q = self.q();
-        self.spawn(async move { Ok(Msg::Radio(q.music_radio_track(&seed).await?.items)) });
+        self.spawn(async move {
+            match q.music_radio_track(&seed).await {
+                Ok(r) => Ok(Msg::Radio(g, r.items)),
+                Err(e) => Ok(Msg::RadioError(g, e.to_string())),
+            }
+        });
     }
 
     fn restore_session(&mut self) {
@@ -1281,22 +1759,34 @@ impl App {
         }
         let pos = sess.pos.clamp(0, sess.queue.len() as i64 - 1) as usize;
         self.mpv.set_property("pause", true).ok();
-        for (i, t) in sess.queue.iter().enumerate() {
-            if i == pos && sess.time > 1.0 {
-                self.mpv.command("loadfile", &[&yt_url(t), "append", "-1", &format!("start={:.0}", sess.time)]).ok();
+        if sess.queue.len() == 1 {
+            if sess.time > 1.0 {
+                self.mpv.command("loadfile", &[&yt_url(&sess.queue[0]), "replace", "-1", &format!("start={:.0}", sess.time)]).ok();
             } else {
-                self.mpv.command("loadfile", &[&yt_url(t), "append"]).ok();
+                self.mpv.command("loadfile", &[&yt_url(&sess.queue[0]), "replace"]).ok();
+            }
+        } else {
+            self.mpv.set_property("playlist-start", pos as i64).ok();
+            self.mpv.command("loadlist", &[&m3u_memory(&sess.queue), "replace"]).ok();
+            self.mpv.set_property("playlist-start", "auto").ok();
+            if sess.time > 1.0 {
+                self.pending_seek = Some((pos as i64, sess.time));
             }
         }
         self.queue = sess.queue;
         self.next_end = pos as i64 + 1;
-        self.mpv.command("playlist-play-index", &[&pos.to_string()]).ok();
         self.pl.pos = pos as i64;
+        self.promote_next();
     }
 
-    fn save_session(&self) {
+    fn save_session_sync(&self) {
         let sess = Session { queue: self.queue.clone(), pos: self.pl.pos, time: self.pl.time };
         write_json(&Session::path(), &sess);
+    }
+
+    fn save_session_async(&self) {
+        let sess = Session { queue: self.queue.clone(), pos: self.pl.pos, time: self.pl.time };
+        std::thread::spawn(move || write_json(&Session::path(), &sess));
     }
 
     // ---- library writes ----
@@ -1362,7 +1852,7 @@ impl App {
     }
 
     fn move_in_list(&mut self, from: usize, to: usize) {
-        if !self.can_reorder() || from == to || to >= self.list.tracks.len() {
+        if !self.can_reorder() || from == to || from >= self.list.tracks.len() || to >= self.list.tracks.len() {
             return;
         }
         let playlist = self.list.id.clone();
@@ -1387,11 +1877,22 @@ impl App {
         if from == to || from >= self.queue.len() || to >= self.queue.len() {
             return;
         }
+        if self.pl.pos >= 0 && (from as i64 <= self.pl.pos || to as i64 <= self.pl.pos) {
+            return;
+        }
+        self.promoted = None;
         // mpv's playlist-move puts the entry where `target` is now, so moving down targets one further.
         let target = if to > from { to + 1 } else { to };
         self.mpv.command("playlist-move", &[&from.to_string(), &target.to_string()]).ok();
         let t = self.queue.remove(from);
         self.queue.insert(to, t);
+        let ne = self.next_end as usize;
+        if from < ne && to >= ne {
+            self.next_end -= 1;
+        } else if from >= ne && to < ne {
+            self.next_end += 1;
+        }
+        self.promote_next();
     }
 
     /// Reads the open playlist's row ids (they're in the raw page, rustypipe drops them).
@@ -1421,6 +1922,7 @@ impl App {
     }
 
     fn apply(&mut self, act: Act) {
+        let radio_gen = self.radio_gen;
         match act {
             Act::Play(t, i) => self.play(t, i),
             Act::PlayNext(t) => self.play_next(t),
@@ -1428,7 +1930,7 @@ impl App {
             Act::RadioOf(id) => {
                 let q = self.q();
                 self.status = tr("Montando rádio…").into();
-                self.spawn(async move { Ok(Msg::RadioStart(q.music_radio(&id).await?.items)) });
+                self.spawn(async move { Ok(Msg::RadioStart(radio_gen, q.music_radio(&id).await?.items)) });
             }
             Act::Enqueue(t) => self.enqueue(vec![t]),
             Act::Jump(i) => {
@@ -1439,6 +1941,7 @@ impl App {
             Act::ClearQueue => self.set_upcoming(vec![]),
             Act::Playlist(id, name) => self.open_list(id, name, false),
             Act::Album(id, name) => self.open_list(id, name, true),
+            Act::PlayList(id, name, album) => self.play_list_now(id, name, album),
             Act::Artist(id) => self.open_artist(id),
             Act::Liked => self.show_liked(),
             Act::Go(v) => self.go(v),
@@ -1504,6 +2007,8 @@ impl App {
             }
             Act::LoginCancel => self.login_wait = None,
             Act::Logout => {
+                self.auth_gen.fetch_add(1, Ordering::SeqCst);
+                self.login_wait = None;
                 self.s.login_browser.clear();
                 self.account = None;
                 self.login_scan = None;
@@ -1512,13 +2017,18 @@ impl App {
                 let rp = self.rp.clone();
                 self.rt.spawn(async move { rp.user_auth_remove_cookie().await.ok() });
                 self.logged_in = false;
+                if let Some(p) = &self.prefetch {
+                    p.clear();
+                }
+                self.promoted = None;
                 self.lib = Default::default();
                 self.liked.clear();
                 self.liked_tracks.clear();
                 std::fs::remove_file(LibraryCache::path()).ok();
                 self.home.clear();
                 self.load_home();
-                audio::apply(self.mpv, &self.s);
+                audio::refresh_ytdlp_cookies();
+                audio::apply_ytdl(self.mpv, &self.s);
                 self.status = tr("Você saiu da conta").into();
             }
             Act::ClearCache => {
@@ -1531,16 +2041,19 @@ impl App {
             }
             Act::ClearHistory => {
                 self.history.clear();
+                self.history_ver += 1;
+                self.cached_summary = None;
                 std::fs::remove_file(settings::history_path()).ok();
             }
             Act::FindVideo => {
                 if let Some(t) = self.current().cloned() {
                     self.status = tr("Procurando o videoclipe…").into();
-                    let q = self.rp.query();
+                    let q = self.q();
+                    let origin_id = t.id.clone();
                     let text = format!("{} {}", ui::artists(&t), t.name);
                     self.spawn(async move {
                         let found = q.music_search_videos(&text).await?.items.items.into_iter().next();
-                        Ok(Msg::VideoFound(found))
+                        Ok(Msg::VideoFound(origin_id, found))
                     });
                 }
             }
@@ -1552,6 +2065,7 @@ impl App {
                     waker.wake();
                 });
             }
+            Act::Toast(msg) => self.status = tr(msg).into(),
             Act::Quit => {
                 self.quitting = true;
                 self.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -1583,12 +2097,16 @@ impl App {
             return;
         }
         self.video_on = on;
+        audio::set_video_tuning(self.mpv, on);
         if on {
             self.ensure_video();
         } else {
+            self.video_gen += 1;
             // Removed, not just hidden: a deselected track could keep its stream downloading.
-            if let Ok(id) = self.mpv.get_property::<i64>("current-tracks/video/id") {
-                self.mpv.command("video-remove", &[&id.to_string()]).ok();
+            while let Ok(id) = self.mpv.get_property::<i64>("current-tracks/video/id") {
+                if self.mpv.command("video-remove", &[&id.to_string()]).is_err() {
+                    break;
+                }
             }
             self.mpv.set_property("vid", "no").ok();
             self.video_for = None;
@@ -1604,10 +2122,17 @@ impl App {
             return;
         }
         self.video_for = Some(t.id.clone());
+        if let Some(u) = self.prefetch.as_ref().and_then(|p| p.get_video(&t.id)) {
+            self.mpv.command("video-add", &[&u, "select"]).ok();
+            self.mpv.command("seek", &["0", "relative+exact"]).ok();
+            return;
+        }
+        self.video_gen += 1;
+        let g = self.video_gen;
         let (s, url, id) = (self.s.clone(), yt_url(&t), t.id.clone());
         self.spawn(async move {
             let found = tokio::task::spawn_blocking(move || audio::video_url(&s, &url)).await.ok().flatten();
-            Ok(Msg::VideoUrl(id, found))
+            Ok(Msg::VideoUrl(g, id, found))
         });
     }
 
@@ -1615,6 +2140,11 @@ impl App {
     /// (a per-file `start`, so nothing else is affected).
     fn swap_current(&mut self, t: TrackItem) {
         let Ok(pos) = usize::try_from(self.pl.pos) else { return };
+        if pos >= self.queue.len() {
+            return;
+        }
+        self.play_seq += 1;
+        self.promoted = None;
         let at = (pos + 1).to_string();
         let start = format!("start={:.1}", self.pl.time.max(0.0));
         self.mpv.command("loadfile", &[&yt_url(&t), "insert-at", &at, &start]).ok();
@@ -1622,6 +2152,7 @@ impl App {
         self.mpv.command("playlist-play-index", &[&at]).ok();
         self.mpv.command("playlist-remove", &[&pos.to_string()]).ok();
         self.queue.remove(pos);
+        self.promote_next();
     }
 
     fn set_mini(&mut self, on: bool) {
@@ -1669,15 +2200,48 @@ impl App {
     }
 
     fn handle(&mut self, msg: Msg) {
-        if !matches!(msg, Msg::Media(_) | Msg::Radio(_) | Msg::Quiet) {
+        if !matches!(
+            msg,
+            Msg::Wake
+                | Msg::StreamReady(_)
+                | Msg::Media(_)
+                | Msg::Radio(..)
+                | Msg::RadioError(..)
+                | Msg::ListMore(..)
+                | Msg::HomeMore(..)
+                | Msg::PlayAppend(..)
+                | Msg::TrackHydrated(..)
+                | Msg::Heat(..)
+                | Msg::Quiet
+        ) {
+            #[cfg(target_os = "linux")]
+            if !matches!(msg, Msg::PwAvailable(_) | Msg::PwTap(_)) {
+                self.status.clear();
+            }
+            #[cfg(not(target_os = "linux"))]
             self.status.clear();
         }
         match msg {
-            Msg::Search(f) => {
+            Msg::Wake => {}
+            Msg::StreamReady(_) => self.promote_next(),
+            Msg::Search(g, f) => {
+                if g != self.search_gen {
+                    return;
+                }
+                if let (Some(p), Some(first)) = (&self.prefetch, f.tracks.first()) {
+                    p.want_fast(&self.s, &first.id);
+                }
                 self.found = Rc::new(f);
                 self.shown_at = self.now();
             }
-            Msg::List(l) => {
+            Msg::List(g, l) => {
+                if g != self.list_gen {
+                    return;
+                }
+                self.drag = None;
+                if let (Some(p), Some(first)) = (&self.prefetch, l.tracks.first()) {
+                    p.want_fast(&self.s, &first.id);
+                }
                 // Same page refreshed: replace in place, no history entry.
                 let same = self.view == View::List && self.list.id == l.id;
                 if l.kind == ListKind::Playlist && self.logged_in && self.owns(&l.id) {
@@ -1686,42 +2250,76 @@ impl App {
                 self.list = Rc::new(l);
                 if same { self.shown_at = self.now() } else { self.go_new(View::List) }
             }
-            Msg::Artist(a) => {
+            Msg::ListMore(g, id, more) => {
+                if g == self.list_gen && self.list.id == id && !more.is_empty() {
+                    Rc::make_mut(&mut self.list).tracks.extend(more);
+                }
+            }
+            Msg::Artist(g, a) => {
+                if g != self.artist_gen {
+                    return;
+                }
                 self.artist = Some(Rc::new(a));
                 self.go_new(View::Artist);
             }
-            Msg::Lyrics(id, body) => {
-                if self.lyrics.as_ref().is_some_and(|(cur, _)| *cur == id) {
-                    self.lyrics = Some((id, Some(body)));
+            Msg::Lyrics(g, id, body) => {
+                if g == self.lyrics_gen && self.lyrics.as_ref().is_some_and(|(cur, _)| *cur == id) {
+                    self.lyrics = Some((id, Some(Rc::new(body))));
                 }
             }
-            Msg::Library(mut p, a) => {
+            Msg::Library(g, mut p, a) => {
+                if g != self.auth_gen.load(Ordering::SeqCst) {
+                    return;
+                }
                 p.retain(shown_in_library);
                 self.lib = (p, a);
                 self.save_library_cache();
             }
-            Msg::Liked(t) => {
+            Msg::Liked(g, t) => {
+                if g != self.auth_gen.load(Ordering::SeqCst) {
+                    return;
+                }
                 self.liked = t.iter().map(|t| t.id.clone()).collect();
                 self.liked_tracks = t;
                 self.save_library_cache();
             }
-            Msg::Home(h, guest) => {
+            Msg::Home(g, h, guest) => {
+                if g != self.home_gen {
+                    return;
+                }
                 self.home = h;
                 if guest {
                     self.renew_session();
+                }
+            }
+            Msg::HomeMore(g, more) => {
+                if g == self.home_gen {
+                    self.home.extend(more);
                 }
             }
             Msg::NewAlbums(a) => {
                 self.new_albums = a;
                 self.save_library_cache();
             }
-            Msg::Radio(t) => {
+            Msg::Radio(g, t) => {
+                if g != self.radio_gen {
+                    return;
+                }
                 self.radio_busy = false;
                 let seen: HashSet<&str> = self.queue.iter().map(|t| t.id.as_str()).collect();
                 let fresh: Vec<_> = t.into_iter().filter(|t| !seen.contains(t.id.as_str())).collect();
                 self.enqueue(fresh);
             }
-            Msg::RadioStart(t) => {
+            Msg::RadioError(g, e) => {
+                if g == self.radio_gen {
+                    self.radio_busy = false;
+                    self.status = tf!("Erro: {}", e);
+                }
+            }
+            Msg::RadioStart(g, t) => {
+                if g != self.radio_gen {
+                    return;
+                }
                 self.play(t, 0);
                 self.radio_on = true;
             }
@@ -1739,9 +2337,10 @@ impl App {
                     self.fetch_set_ids(self.list.id.clone());
                 }
                 let q = self.q();
+                let g = self.auth_gen.load(Ordering::SeqCst);
                 self.spawn(async move {
                     let (p, a) = tokio::join!(q.music_saved_playlists(), q.music_saved_albums());
-                    Ok(Msg::Library(p?.items, a?.items))
+                    Ok(Msg::Library(g, p?.items, a?.items))
                 });
             }
             Msg::Quiet => {}
@@ -1751,8 +2350,11 @@ impl App {
                 }
             }
             // Startup refresh done: what loaded with the old cookies loads again with the new ones.
-            Msg::Refreshed => {
-                audio::apply(self.mpv, &self.s);
+            Msg::Refreshed(g) => {
+                if g != self.auth_gen.load(Ordering::SeqCst) {
+                    return;
+                }
+                audio::apply_ytdl(self.mpv, &self.s);
                 self.fetch_account();
                 self.load_library();
                 self.load_home();
@@ -1772,7 +2374,10 @@ impl App {
                     self.show_window();
                 }
             }
-            Msg::Account(a) => {
+            Msg::Account(g, a) => {
+                if g != self.auth_gen.load(Ordering::SeqCst) {
+                    return;
+                }
                 // Signed in, yet YouTube knows no account: the session was dropped.
                 if a.is_none() {
                     self.renew_session();
@@ -1785,18 +2390,23 @@ impl App {
                 }
                 self.ytdlp_version = v;
             }
-            Msg::LoggedIn(browser) => {
+            Msg::LoggedIn(g, browser) => {
+                if g != self.auth_gen.load(Ordering::SeqCst) {
+                    return;
+                }
                 self.s.login_browser = browser.unwrap_or_default();
                 self.logged_in = true;
                 self.login_wait = None;
+                if let Some(p) = &self.prefetch {
+                    p.clear();
+                }
                 self.fetch_account();
-                audio::apply(self.mpv, &self.s);
+                audio::apply_ytdl(self.mpv, &self.s);
                 self.go(View::Home);
                 self.load_library();
                 self.load_home();
             }
             Msg::Error(e) => {
-                self.radio_busy = false;
                 self.status = tf!("Erro: {}", e);
             }
             Msg::Media(e) => self.media(e),
@@ -1804,10 +2414,35 @@ impl App {
                 let answer = self.ipc(&line);
                 reply.send(answer).ok();
             }
-            Msg::PlayRadio(t) => self.radio(t),
-            Msg::PlayNow(t) => self.play(t, 0),
-            Msg::VideoUrl(id, url) => {
-                if self.video_on && self.current().is_some_and(|t| t.id == id) {
+            Msg::PlayRadio(g, t) => {
+                if g == self.play_gen {
+                    self.radio(t);
+                }
+            }
+            Msg::TrackHydrated(id, full) => {
+                let mut changed = false;
+                for t in &mut self.queue {
+                    if t.id == id {
+                        *t = full.clone();
+                        changed = true;
+                    }
+                }
+                if changed && self.current().is_some_and(|t| t.id == id) {
+                    self.last.2.clear();
+                }
+            }
+            Msg::PlayNow(g, t) => {
+                if g == self.play_gen {
+                    self.play(t, 0);
+                }
+            }
+            Msg::PlayAppend(g, more) => {
+                if g == self.play_gen {
+                    self.enqueue(more);
+                }
+            }
+            Msg::VideoUrl(g, id, url) => {
+                if g == self.video_gen && self.video_on && self.current().is_some_and(|t| t.id == id) {
                     match url {
                         Some(u) => {
                             self.mpv.command("video-add", &[&u, "select"]).ok();
@@ -1819,19 +2454,28 @@ impl App {
                     }
                 }
             }
-            Msg::VideoFound(found) => match found {
-                Some(v) => {
-                    self.status = tf!("Videoclipe: {}", v.name);
-                    // A different recording: it replaces the track, then its picture is added.
-                    self.swap_current(v);
-                    self.video_on = true;
-                    self.video_for = None;
+            Msg::VideoFound(origin_id, found) => {
+                if self.current().is_none_or(|t| t.id != origin_id) {
+                    return;
                 }
-                None => self.status = tr("Não encontrei um videoclipe para esta faixa.").into(),
-            },
+                match found {
+                    Some(v) => {
+                        self.status = tf!("Videoclipe: {}", v.name);
+                        if let Some(p) = &self.prefetch {
+                            p.want_fast(&self.s, &v.id);
+                        }
+                        // A different recording: it replaces the track, then its picture is added.
+                        self.swap_current(v);
+                        self.video_on = true;
+                        self.video_for = None;
+                    }
+                    None => self.status = tr("Não encontrei um videoclipe para esta faixa.").into(),
+                }
+            }
             Msg::SkinReady(r) => match r {
                 Ok(name) => {
                     self.s.winamp_skin = name;
+                    self.cached_skins = None;
                     self.status = tr("Skin instalada. Abra o mini player (Ctrl+M) para usar.").into();
                 }
                 Err(e) => self.status = tf!("Erro baixando a skin: {}", e),
@@ -1844,6 +2488,17 @@ impl App {
                 tray::TrayCmd::Quit => self.apply(Act::Quit),
                 tray::TrayCmd::Volume(n) => drop(self.mpv.command("add", &["volume", &(n * 5).to_string()])),
             },
+            #[cfg(target_os = "linux")]
+            Msg::PwAvailable(ok) => {
+                self.pw_ok = ok;
+            }
+            #[cfg(target_os = "linux")]
+            Msg::PwTap(tap) => {
+                self.pw_starting = false;
+                if self.mini {
+                    self.pw = tap;
+                }
+            }
         }
     }
 
@@ -1852,6 +2507,9 @@ impl App {
             return;
         }
         match e {
+            MediaControlEvent::OpenUri(uri) => {
+                self.play_link(&uri).ok();
+            }
             MediaControlEvent::Raise => self.show_window(),
             MediaControlEvent::Quit => self.apply(Act::Quit),
             _ => {}
@@ -1872,23 +2530,35 @@ impl App {
         }
         let Some(f) = self.fader.as_mut() else { return };
         let pos = usize::try_from(self.pl.pos).ok();
-        let next = pos.and_then(|p| self.queue.get(p + 1)).map(|t| (t.id.as_str(), yt_url(t)));
+        let next = pos.and_then(|p| self.queue.get(p + 1)).map(|t| {
+            let (url, ua) = self
+                .prefetch
+                .as_ref()
+                .and_then(|pf| pf.get_ready(&t.id, self.s.quality))
+                .unwrap_or_else(|| (yt_url(t), String::new()));
+            (t.id.as_str(), url, ua)
+        });
         let now = crossfade::Now {
             pos: self.pl.pos,
             paused: self.pl.paused,
             time: self.pl.time,
             dur: self.pl.dur,
+            vol: self.pl.vol,
+            muted: self.pl.muted,
+            settings_gen: self.settings_gen,
             current: pos.and_then(|p| self.queue.get(p)).map(|t| t.id.as_str()),
             next,
         };
         f.tick(self.mpv, &self.s, now);
         // Past the middle of a fade the incoming track is what's heard: the interface, MPRIS and the
         // tray follow it (its time from the helper), so nothing jumps when the main player catches up.
-        self.xfade = f.display().map(|d| (d.k, d.from));
-        if let Some(d) = f.display().filter(|d| d.k >= 0.5 && d.dur > 0.0) {
-            self.pl.pos = d.from + 1;
-            self.pl.time = d.time;
-            self.pl.dur = d.dur;
+        if let Some(d) = f.display() {
+            self.xfade = Some((d.k, d.from));
+            if d.k >= 0.5 && d.dur > 0.0 {
+                self.pl.pos = d.from + 1;
+                self.pl.time = d.time;
+                self.pl.dur = d.dur;
+            }
         }
     }
 
@@ -1903,9 +2573,7 @@ impl App {
         // Tray hover: title and artist.
         if let Some(tray) = &self.tray {
             let (title, mut desc) = match self.current() {
-                Some(t) => {
-                    (t.name.clone(), tray::escape(&ui::artists(t)))
-                }
+                Some(t) => (tray::escape(&t.name), tray::escape(&ui::artists(t))),
                 None => ("YtmFast".into(), tr("Nada tocando").into()),
             };
             if paused {
@@ -1914,14 +2582,19 @@ impl App {
             tray.now_playing(&self.rt, title, desc);
         }
         if track_changed {
-            // Each song frees a lot (mpv's demuxer and decoder for the last one): give it back.
-            trim_heap();
+            self.play_seq += 1;
+            self.promoted = None;
+            self.promote_next();
+            if self.last_heap_trim.is_none_or(|t| t.elapsed() >= Duration::from_secs(30)) {
+                self.last_heap_trim = Some(Instant::now());
+                trim_heap();
+            }
             let title = self.current().map_or("YtmFast".into(), |t| format!("{} • {}", t.name, ui::artists(t)));
             self.ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
             if pos >= self.next_end {
                 self.next_end = pos + 1;
             }
-            self.save_session();
+            self.session_dirty_since.get_or_insert_with(Instant::now);
             if self.view == View::Lyrics || self.lyrics_panel {
                 self.load_lyrics();
             }
@@ -1963,10 +2636,10 @@ impl App {
     fn record_history(&mut self) {
         let p = &self.pl;
         let scrobble = !self.s.listenbrainz_token.trim().is_empty();
-        if !(self.s.history || scrobble) || p.pos < 0 || self.recorded == p.pos || p.dur <= 0.0 || p.time < (p.dur / 2.0).min(30.0) {
+        if !(self.s.history || scrobble) || p.pos < 0 || self.recorded_seq == self.play_seq || p.dur <= 0.0 || p.time < (p.dur / 2.0).min(30.0) {
             return;
         }
-        self.recorded = p.pos;
+        self.recorded_seq = self.play_seq;
         let started = now_secs().saturating_sub(p.time as u64);
         if let Some(t) = self.current().cloned() {
             if scrobble {
@@ -1977,7 +2650,10 @@ impl App {
             }
             self.history.insert(0, Played { track: t, at: now_secs() });
             self.history.truncate(settings::HISTORY_MAX);
-            write_json(&settings::history_path(), &self.history);
+            self.history_ver += 1;
+            self.cached_summary = None;
+            let snap = self.history.clone();
+            std::thread::spawn(move || write_json(&settings::history_path(), &snap));
         }
     }
 
@@ -1999,6 +2675,7 @@ impl App {
         }
         if self.s.language != self.applied.language {
             i18n::apply(&self.s.language);
+            self.cached_devices = None;
             self.load_home();
         }
         if self.s.autostart_tray != self.applied.autostart_tray {
@@ -2006,33 +2683,43 @@ impl App {
         }
 
         let (a, b) = (&self.applied, &self.s);
+        let ytdl_changed = a.quality != b.quality || a.proxy != b.proxy;
+        let playback_changed = a.gapless != b.gapless || a.buffer_mb != b.buffer_mb || a.repeat != b.repeat || a.speed != b.speed;
+        let dsp_changed = a.normalize != b.normalize || a.audio_device != b.audio_device || a.eq_on != b.eq_on || a.eq_loudness != b.eq_loudness || a.balance != b.balance || a.mono != b.mono;
         let eq_moved = a.eq_preamp_db != b.eq_preamp_db || a.eq_bands_db != b.eq_bands_db;
-        let audio_changed = a.quality != b.quality
-            || a.normalize != b.normalize
-            || a.gapless != b.gapless
-            || a.audio_device != b.audio_device
-            || a.eq_on != b.eq_on
-            || a.eq_loudness != b.eq_loudness
-            || a.balance != b.balance
-            || a.mono != b.mono
-            || a.buffer_mb != b.buffer_mb
-            || a.repeat != b.repeat
-            || a.speed != b.speed
-            || a.proxy != b.proxy;
-        if audio_changed {
-            audio::apply(self.mpv, &self.s);
+
+        if ytdl_changed {
+            if let Some(p) = &self.prefetch {
+                p.sync_settings(&self.s);
+            }
+            self.promoted = None;
+            audio::apply_ytdl(self.mpv, &self.s);
+        }
+        if playback_changed {
+            audio::apply_playback(self.mpv, &self.s, self.video_on);
+        }
+        if dsp_changed {
+            self.eq_sent.clear();
+            audio::apply_dsp(self.mpv, &self.s, self.pl.vol);
         } else if eq_moved && self.s.eq_on {
             // A band being dragged: retuned in place, no rebuilt filter chain (no dropout). A flat
             // curve, or no filter in place yet, takes the full path.
             let vol = self.pl.vol;
             if audio::eq_curve(&self.s, vol).is_none() || !audio::update_eq(self.mpv, &self.s, vol, &mut self.eq_sent) {
-                audio::apply(self.mpv, &self.s);
+                self.eq_sent.clear();
+                audio::apply_dsp(self.mpv, &self.s, vol);
+            }
+        }
+        if ytdl_changed || playback_changed || dsp_changed {
+            self.settings_gen += 1;
+            if let Some(f) = self.fader.as_mut() {
+                f.cancel(self.mpv);
             }
         }
         // A new skin or scale applies at once if the mini player is open.
         let skin_changed = a.winamp_skin != b.winamp_skin || a.skin_scale != b.skin_scale || a.deck_playlist != b.deck_playlist || a.deck_eq != b.deck_eq;
         if a.zoom != b.zoom {
-            self.ctx.set_zoom_factor(b.zoom);
+            self.ctx.set_zoom_factor(if self.mini { 1.0 } else { b.zoom });
         }
         if a.theme != b.theme || a.tilt != b.tilt || a.effects_3d != b.effects_3d || a.reduce_motion != b.reduce_motion {
             self.applied_theme = None;
@@ -2082,11 +2769,17 @@ impl App {
         match self.ctx.try_load_bytes(&url) {
             Ok(egui::load::BytesPoll::Ready { bytes, .. }) => {
                 let c = ui::art_color(&bytes);
+                if self.art_colors.len() >= 512 {
+                    self.art_colors.clear();
+                }
                 self.art_colors.insert(url, c);
                 c
             }
             Ok(_) => None,
             Err(_) => {
+                if self.art_colors.len() >= 512 {
+                    self.art_colors.clear();
+                }
                 self.art_colors.insert(url, None);
                 None
             }
@@ -2149,8 +2842,10 @@ impl App {
                 self.quitting = true;
             }
         }
-        // Idle = zero CPU; only tick while something is playing.
-        if self.pl.pos >= 0 && !self.pl.paused {
+        // Idle = zero CPU; only tick while something is playing (faster while crossfading).
+        if self.fader.as_ref().is_some_and(|f| f.active()) {
+            ctx.request_repaint_after(Duration::from_millis(33));
+        } else if self.pl.pos >= 0 && !self.pl.paused {
             ctx.request_repaint_after(Duration::from_millis(500));
         }
     }
@@ -2164,8 +2859,10 @@ impl App {
         #[cfg(target_os = "linux")]
         {
             self.pw = None;
+            self.pw_starting = false;
         }
         self.skin = None;
+        self.art_colors.clear();
         self.transition = Default::default();
         // Decoded artwork, fonts and the image byte cache live in the window's context: let them go
         // with it instead of carrying them into the tray. The next window gets a fresh context.
@@ -2176,7 +2873,8 @@ impl App {
         self.s.volume = self.pl.vol;
         self.s.save();
         self.unsaved_since = None;
-        self.save_session();
+        self.session_dirty_since = None;
+        self.save_session_sync();
     }
 }
 
@@ -2286,7 +2984,10 @@ fn playback(m: &Mpv, e: &MediaControlEvent) -> bool {
         MediaControlEvent::Toggle => m.command("cycle", &["pause"]),
         MediaControlEvent::Next => m.command("playlist-next", &[]),
         MediaControlEvent::Previous => m.command("playlist-prev", &[]),
-        MediaControlEvent::Stop => m.command("stop", &[]),
+        MediaControlEvent::Stop => {
+            let _ = m.set_property("pause", true);
+            m.command("seek", &["0", "absolute"])
+        }
         MediaControlEvent::Seek(d) => m.command("seek", &[&(10.0 * sign(d)).to_string()]),
         MediaControlEvent::SeekBy(d, t) => m.command("seek", &[&(t.as_secs_f64() * sign(d)).to_string()]),
         MediaControlEvent::SetPosition(MediaPosition(t)) => m.command("seek", &[&t.as_secs_f64().to_string(), "absolute"]),
@@ -2343,7 +3044,8 @@ fn main() -> eframe::Result {
     #[cfg(target_os = "linux")]
     let mut forced_egl = nvidia_only_egl();
     settings::migrate_old_name();
-    i18n::apply(&Settings::load().language);
+    let initial_settings = Settings::load();
+    i18n::apply(&initial_settings.language);
     let args: Vec<String> = std::env::args().skip(1).collect();
     // A GUI program has no console: `ytmfast now-playing` from a terminal writes to the caller's.
     #[cfg(windows)]
@@ -2360,11 +3062,14 @@ fn main() -> eframe::Result {
         STARTUP_LINK.set(link.clone()).ok();
     }
     let slot: Rc<std::cell::RefCell<Option<App>>> = Rc::default();
+    let pending_settings: Rc<std::cell::RefCell<Option<Settings>>> = Rc::new(std::cell::RefCell::new(Some(initial_settings)));
     // Windows / macOS: `--tray` opens the window hidden (the tray lives on its event loop).
     let mut start_hidden = cfg!(not(target_os = "linux")) && args.first().is_some_and(|a| a == "--tray");
     // `--tray` (login autostart): no window, so no GL driver, until the tray icon is clicked.
     if cfg!(target_os = "linux") && args.first().is_some_and(|a| a == "--tray") {
-        let mut app = App::new(None);
+        let s = pending_settings.borrow_mut().take().unwrap_or_else(Settings::load);
+        let mini = s.start_mini;
+        let mut app = App::new(None, s, mini);
         if app.has_tray && !app.background() {
             app.window_closed();
             return Ok(());
@@ -2375,7 +3080,8 @@ fn main() -> eframe::Result {
         // The window opens straight in its mode: mini (fixed size, own title bar) or full.
         let (mini, viewport) = {
             let app = slot.borrow();
-            let s = app.as_ref().map_or_else(Settings::load, |a| a.s.clone());
+            let ps = pending_settings.borrow();
+            let s = app.as_ref().map_or_else(|| ps.as_ref().cloned().unwrap_or_else(Settings::load), |a| a.s.clone());
             let mini = app.as_ref().map_or(s.start_mini, |a| a.mini);
             let base = egui::ViewportBuilder::default()
                 .with_visible(!std::mem::take(&mut start_hidden))
@@ -2397,7 +3103,7 @@ fn main() -> eframe::Result {
         // drawn on demand anyway, so this costs nothing.
         let mut opts = eframe::NativeOptions { viewport, ..Default::default() };
         opts.glow_options.vsync = false;
-        let s2 = slot.clone();
+        let (s2, ps2) = (slot.clone(), pending_settings.clone());
         let run = eframe::run_native(
             "ytmfast",
             opts,
@@ -2409,9 +3115,8 @@ fn main() -> eframe::Result {
                         app
                     }
                     None => {
-                        let mut app = App::new(Some(cc));
-                        app.mini = mini;
-                        app
+                        let s = ps2.borrow_mut().take().unwrap_or_else(Settings::load);
+                        App::new(Some(cc), s, mini)
                     }
                 };
                 Ok(Box::new(Host { app: Some(app), slot: s2, last_frame: std::time::Instant::now() }))
@@ -2427,8 +3132,7 @@ fn main() -> eframe::Result {
         run?;
         let Some(mut app) = slot.borrow_mut().take() else { break };
         if std::mem::take(&mut app.reopen) && !app.quitting {
-            // Mini <-> full: same app, new window in the other mode.
-            app.window_closed();
+            // Mini <-> full: same app, new window in the other mode (Host::on_exit already saved state).
             *slot.borrow_mut() = Some(app);
             continue;
         }
@@ -2437,7 +3141,9 @@ fn main() -> eframe::Result {
         }
         app.to_tray = false;
         if !app.background() {
-            app.window_closed();
+            app.s.volume = app.pl.vol;
+            app.s.save();
+            app.save_session_sync();
             break;
         }
         *slot.borrow_mut() = Some(app);

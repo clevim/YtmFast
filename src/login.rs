@@ -5,9 +5,12 @@ use std::path::Path;
 #[cfg(not(windows))]
 use std::process::Command;
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::settings::{data_dir, make_private};
 use crate::i18n::tr;
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Our id and label. Ids in FIREFOX_FORKS are read as Firefox profiles; the rest are yt-dlp
 /// browser names.
@@ -113,7 +116,7 @@ pub fn detect() -> Vec<(&'static str, &'static str)> {
 }
 
 pub fn label(id: &str) -> &'static str {
-    BROWSERS.iter().find(|(b, _)| *b == id).map_or("navegador", |(_, l)| l)
+    BROWSERS.iter().find(|(b, _)| *b == id).map_or_else(|| tr("navegador"), |(_, l)| l)
 }
 
 /// Keeps the Netscape header and the youtube.com cookies; drops every other site.
@@ -142,7 +145,9 @@ fn signed_in(cookies: &str) -> bool {
 /// Cookies inside containers count too, as with yt-dlp; outside ones win a tie.
 #[cfg(target_os = "linux")]
 fn firefox_cookies(profile: &Path) -> Result<String, String> {
-    let tmp = data_dir().join(".firefox-cookies");
+    let n = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = data_dir().join(format!(".firefox-cookies-{}-{n}", std::process::id()));
+    std::fs::remove_dir_all(&tmp).ok();
     std::fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
     make_private(&tmp);
     let read = || -> Result<String, String> {
@@ -202,7 +207,8 @@ pub fn import(browser: &str) -> Result<String, String> {
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     make_private(&dir);
     // The export holds every site's cookies: it lives in our private folder for a moment, then goes.
-    let tmp = dir.join(".browser-cookies.tmp");
+    let n = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = dir.join(format!(".browser-cookies-{}-{n}.tmp", std::process::id()));
     let run = || -> Result<String, String> {
         // Created owner-only before yt-dlp fills it. It must already be a valid (empty) cookie jar:
         // yt-dlp loads the file first and gives up on an empty one, writing nothing.
@@ -301,17 +307,27 @@ pub fn open_in(browser: Option<&str>, url: &str) {
     }
     #[cfg(not(any(windows, target_os = "macos")))]
     {
-        let launched = browser.and_then(|b| {
-            let desktop = match b {
-                "chrome" => "google-chrome",
-                "edge" => "microsoft-edge",
-                other => other,
-            };
-            Command::new("gtk-launch").args([desktop, url]).stdout(Stdio::null()).stderr(Stdio::null()).spawn().ok()
+        let browser = browser.map(String::from);
+        let url = url.to_string();
+        std::thread::spawn(move || {
+            let launched = browser.as_deref().is_some_and(|b| {
+                let candidates: &[&str] = match b {
+                    "chrome" => &["google-chrome"],
+                    "edge" => &["microsoft-edge"],
+                    "brave" => &["brave-browser", "brave"],
+                    "vivaldi" => &["vivaldi-stable", "vivaldi"],
+                    "zen" => &["app.zen_browser.zen", "zen-browser", "zen"],
+                    "librewolf" => &["io.gitlab.librewolf-community", "librewolf"],
+                    other => return Command::new("gtk-launch").args([other, &url]).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success()),
+                };
+                candidates
+                    .iter()
+                    .any(|desktop| Command::new("gtk-launch").args([*desktop, &url]).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success()))
+            });
+            if !launched {
+                Command::new("xdg-open").arg(&url).stdout(Stdio::null()).stderr(Stdio::null()).status().ok();
+            }
         });
-        if launched.is_none() {
-            Command::new("xdg-open").arg(url).stdout(Stdio::null()).stderr(Stdio::null()).spawn().ok();
-        }
     }
 }
 

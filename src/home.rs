@@ -39,10 +39,15 @@ impl Card {
         }
     }
 
-    /// The song as a queue entry, from what the card shows (artist = text before the first " • ").
+    /// The song as a queue entry, from what the card shows (artist = first non-type segment).
     fn track(&self) -> Option<rustypipe::model::TrackItem> {
         let Open::Song(id, video) = &self.open else { return None };
-        let artist = self.sub.split(" • ").next().unwrap_or_default();
+        let artist = self
+            .sub
+            .split(" • ")
+            .map(str::trim)
+            .find(|s| !s.is_empty() && !matches!(*s, "Song" | "Música" | "Video" | "Vídeo" | "Album" | "Álbum" | "Single" | "EP"))
+            .unwrap_or_default();
         serde_json::from_value(json!({
             "id": id,
             "name": self.title,
@@ -86,20 +91,21 @@ pub fn answered_as_guest(v: &Value) -> bool {
     })
 }
 
-/// The home shelves, and whether YouTube answered as to a guest.
-pub async fn fetch(q: &RustyPipeQuery) -> Result<(Vec<Shelf>, bool), Error> {
-    let mut shelves = vec![];
+/// Streams the home shelves page-by-page so the top shelves appear immediately (~250 ms).
+pub async fn fetch_stream(q: &RustyPipeQuery, mut on_page: impl FnMut(Vec<Shelf>, bool, bool)) -> Result<(), Error> {
     let mut page: Value = serde_json::from_str(&q.raw(ClientType::DesktopMusic, "browse", &json!({ "browseId": "FEmusic_home" })).await?).unwrap_or_default();
     let guest = answered_as_guest(&page);
     // Continuation tokens only work with the visitor id that got the first page.
     let q = q.clone().visitor_data_opt(page["responseContext"]["visitorData"].as_str());
     // ponytail: 5 continuation pages (~30 shelves), about what the website loads while scrolling
-    for _ in 0..5 {
+    for i in 0..5 {
+        let mut shelves = vec![];
         collect(&page, &mut shelves);
+        on_page(shelves, guest, i == 0);
         let Some(token) = find(&page, "nextContinuationData").and_then(|c| c["continuation"].as_str()).map(String::from) else { break };
         page = serde_json::from_str(&q.raw(ClientType::DesktopMusic, "browse", &json!({ "continuation": token })).await?).unwrap_or_default();
     }
-    Ok((shelves, guest))
+    Ok(())
 }
 
 /// First value under `key`, depth first.
@@ -219,5 +225,13 @@ mod tests {
         let guest = json!({ "responseContext": { "serviceTrackingParams": [{ "service": "GFEEDBACK", "params": [{ "key": "logged_in", "value": "0" }] }] } });
         assert!(answered_as_guest(&guest));
         assert!(!answered_as_guest(&json!({ "responseContext": { "serviceTrackingParams": [{ "params": [{ "key": "logged_in", "value": "1" }] }] } })));
+
+        let prefixed = Card {
+            title: "Never Gonna Give You Up".into(),
+            sub: "Song • Rick Astley • 1.5B plays".into(),
+            thumb: vec![],
+            open: Open::Song("dQw4w9WgXcQ".into(), false),
+        };
+        assert_eq!(prefixed.track().unwrap().artists[0].name, "Rick Astley");
     }
 }

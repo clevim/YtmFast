@@ -19,6 +19,8 @@ pub struct Lyrics {
     pub source: String,
     /// Per synced line, its words. Empty = no word timing.
     pub words: Vec<Vec<Word>>,
+    /// Optional translated line per `synced` line (or `plain` line when unsynced).
+    pub translated: Vec<String>,
 }
 
 impl Lyrics {
@@ -32,12 +34,35 @@ impl Lyrics {
     }
 }
 
-/// Any failure ends as empty lyrics instead of an endless "loading". `words`: try KuGou's
-/// word-timed lyrics first.
-pub async fn fetch(q: &RustyPipeQuery, t: &TrackItem, words: bool) -> Lyrics {
+/// Any failure ends as empty lyrics instead of an endless "loading". `words`: try Better Lyrics /
+/// KuGou word-timed lyrics first.
+pub async fn fetch(q: &RustyPipeQuery, t: &TrackItem, words: bool, translate: bool, target_lang: &str) -> Lyrics {
+    let mut out = fetch_inner(q, t, words).await;
+    if translate && !out.is_empty() {
+        let lines: Vec<String> = if !out.synced.is_empty() {
+            out.synced.iter().map(|(_, s)| s.clone()).collect()
+        } else {
+            out.plain.lines().map(str::to_string).collect()
+        };
+        let lang = target_lang.to_string();
+        if let Ok(tr_lines) = tokio::task::spawn_blocking(move || translate_lines(&lines, &lang)).await {
+            out.translated = tr_lines;
+        }
+    }
+    out
+}
+
+async fn fetch_inner(q: &RustyPipeQuery, t: &TrackItem, words: bool) -> Lyrics {
+    let (artist, name, dur) = (t.artists.first().map(|a| a.name.clone()).unwrap_or_default(), t.name.clone(), t.duration);
     if words {
-        let (artist, name, dur) = (t.artists.first().map(|a| a.name.clone()).unwrap_or_default(), t.name.clone(), t.duration);
-        if let Some(l) = tokio::task::spawn_blocking(move || kugou(&artist, &name, dur)).await.ok().flatten() {
+        let (a, n) = (artist.clone(), name.clone());
+        if let Some(l) = tokio::task::spawn_blocking(move || better_lyrics(&a, &n, dur, true)).await.ok().flatten()
+            && !l.words.is_empty()
+        {
+            return l;
+        }
+        let (a, n) = (artist.clone(), name.clone());
+        if let Some(l) = tokio::task::spawn_blocking(move || kugou(&a, &n, dur)).await.ok().flatten() {
             return l;
         }
     }
@@ -48,7 +73,10 @@ pub async fn fetch(q: &RustyPipeQuery, t: &TrackItem, words: bool) -> Lyrics {
             return l;
         }
     }
-    let (artist, name, dur) = (t.artists.first().map(|a| a.name.clone()).unwrap_or_default(), t.name.clone(), t.duration);
+    let (a, n) = (artist.clone(), name.clone());
+    if let Some(l) = tokio::task::spawn_blocking(move || better_lyrics(&a, &n, dur, words)).await.ok().flatten() {
+        return l;
+    }
     let lrclib = tokio::task::spawn_blocking(move || lrclib(&artist, &name, dur)).await.ok().flatten();
     if let Some(l) = lrclib.as_ref().filter(|l| !l.synced.is_empty()) {
         return l.clone();
@@ -56,7 +84,7 @@ pub async fn fetch(q: &RustyPipeQuery, t: &TrackItem, words: bool) -> Lyrics {
     if let Some(lid) = lyrics_id
         && let Ok(l) = q.music_lyrics(&lid).await
     {
-        return Lyrics { synced: vec![], plain: l.body, source: l.footer, words: vec![] };
+        return Lyrics { synced: vec![], plain: l.body, source: l.footer, words: vec![], translated: vec![] };
     }
     lrclib.unwrap_or_default()
 }
@@ -103,7 +131,7 @@ fn parse_ytm(v: &Value) -> Option<Lyrics> {
         return None;
     }
     let source = data["sourceMessage"].as_str().unwrap_or_default().to_string();
-    Some(Lyrics { plain: synced.iter().map(|(_, l)| l.as_str()).collect::<Vec<_>>().join("\n"), synced, source, words: vec![] })
+    Some(Lyrics { plain: synced.iter().map(|(_, l)| l.as_str()).collect::<Vec<_>>().join("\n"), synced, source, words: vec![], translated: vec![] })
 }
 
 fn enc(s: &str) -> String {
@@ -138,7 +166,7 @@ fn lrclib_record(v: &Value) -> Option<Lyrics> {
     let synced = v["syncedLyrics"].as_str().map(parse_lrc).unwrap_or_default();
     let plain = v["plainLyrics"].as_str().unwrap_or_default().to_string();
     let words = plain.split_whitespace().count().max(synced.iter().map(|(_, l)| l.split_whitespace().count()).sum());
-    (words >= 8).then(|| Lyrics { synced, plain, source: tr("Fonte: LRCLIB").into(), words: vec![] })
+    (words >= 8).then(|| Lyrics { synced, plain, source: tr("Fonte: LRCLIB").into(), words: vec![], translated: vec![] })
 }
 
 /// "[mm:ss.xx] line" rows; rows with several stamps repeat the line.
@@ -172,25 +200,32 @@ fn loose(s: &str) -> String {
     s.split(['(', '[', '-']).next().unwrap_or(s).chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect()
 }
 
+fn kugou_matches(song: &str, singer: &str, want_title: &str, want_artist: &str) -> bool {
+    let (song, singer) = (loose(song), loose(singer));
+    !want_title.is_empty()
+        && !want_artist.is_empty()
+        && !song.is_empty()
+        && !singer.is_empty()
+        && (song.contains(want_title) || want_title.contains(&song))
+        && (singer.contains(want_artist) || want_artist.contains(&singer))
+}
+
 /// KuGou: search by "artist - title" and length, take the closest length within 3 s whose names
 /// match, download its KRC.
 fn kugou(artist: &str, title: &str, dur: Option<u32>) -> Option<Lyrics> {
     let dur = f64::from(dur?);
-    let search = format!("https://krcs.kugou.com/search?ver=1&man=yes&client=mobi&keyword={}&duration={}&hash=", enc(&format!("{artist} - {title}")), dur * 1000.0);
-    let found = get_json(&search)?;
     let (want_title, want_artist) = (loose(title), loose(artist));
-    // A title made only of brackets ("(Intro)") leaves nothing to match: any song would pass.
-    if want_title.is_empty() {
+    // A title or artist made only of brackets ("(Intro)") leaves nothing to match.
+    if want_title.is_empty() || want_artist.is_empty() {
         return None;
     }
+    let search = format!("https://krcs.kugou.com/search?ver=1&man=yes&client=mobi&keyword={}&duration={}&hash=", enc(&format!("{artist} - {title}")), dur * 1000.0);
+    let found = get_json(&search)?;
     let num = |v: &Value| v.as_f64().or_else(|| v.as_str()?.parse().ok());
     let best = found["candidates"]
         .as_array()?
         .iter()
-        .filter(|c| {
-            let (song, singer) = (loose(c["song"].as_str().unwrap_or("")), loose(c["singer"].as_str().unwrap_or("")));
-            !song.is_empty() && (song.contains(&want_title) || want_title.contains(&song)) && (singer.contains(&want_artist) || want_artist.contains(&singer))
-        })
+        .filter(|c| kugou_matches(c["song"].as_str().unwrap_or(""), c["singer"].as_str().unwrap_or(""), &want_title, &want_artist))
         .filter_map(|c| Some(((num(&c["duration"])? / 1000.0 - dur).abs(), c)))
         .filter(|(off, _)| *off <= 3.0)
         .min_by(|a, b| a.0.total_cmp(&b.0))?
@@ -214,7 +249,164 @@ fn kugou(artist: &str, title: &str, dur: Option<u32>) -> Option<Lyrics> {
     }
     let synced: Vec<(f64, String)> = lines.iter().map(|(t, w)| (*t, w.iter().map(|x| x.2.as_str()).collect::<String>().trim().to_string())).collect();
     let plain = synced.iter().map(|(_, l)| l.as_str()).collect::<Vec<_>>().join("\n");
-    Some(Lyrics { synced, plain, source: tr("Fonte: KuGou").into(), words: lines.into_iter().map(|(_, w)| w).collect() })
+    Some(Lyrics { synced, plain, source: tr("Fonte: KuGou").into(), words: lines.into_iter().map(|(_, w)| w).collect(), translated: vec![] })
+}
+
+fn parse_ttml_time(s: &str) -> Option<f64> {
+    let s = s.trim();
+    if let Some(ms) = s.strip_suffix("ms") {
+        return ms.parse::<f64>().ok().map(|v| v / 1000.0);
+    }
+    if let Some(sec) = s.strip_suffix('s') {
+        return sec.parse::<f64>().ok();
+    }
+    let parts: Vec<&str> = s.split(':').collect();
+    match parts.as_slice() {
+        [sec] => sec.parse::<f64>().ok(),
+        [m, s] => Some(m.parse::<f64>().ok()? * 60.0 + s.parse::<f64>().ok()?),
+        [h, m, s] => Some(h.parse::<f64>().ok()? * 3600.0 + m.parse::<f64>().ok()? * 60.0 + s.parse::<f64>().ok()?),
+        _ => None,
+    }
+}
+
+fn xml_unescape(s: &str) -> String {
+    s.replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&#39;", "'")
+}
+
+fn xml_attr(attrs: &str, name: &str) -> Option<String> {
+    let needle = format!("{name}=");
+    let i = attrs.find(&needle)?;
+    let rest = attrs[i + needle.len()..].trim_start();
+    let quote = rest.chars().next().filter(|&c| c == '"' || c == '\'')?;
+    let body = &rest[quote.len_utf8()..];
+    let end = body.find(quote)?;
+    Some(body[..end].to_string())
+}
+
+fn strip_tags(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut inside = false;
+    for ch in s.chars() {
+        match ch {
+            '<' => inside = true,
+            '>' => inside = false,
+            _ if !inside => out.push(ch),
+            _ => {}
+        }
+    }
+    xml_unescape(&out)
+}
+
+pub fn parse_ttml(xml: &str, with_words: bool) -> Option<Lyrics> {
+    let mut synced = Vec::new();
+    let mut words = Vec::new();
+    let mut rest = xml;
+    while let Some(p_start) = rest.find("<p ") {
+        rest = &rest[p_start + 3..];
+        let Some(tag_end) = rest.find('>') else { break };
+        let attrs = &rest[..tag_end];
+        let body_start = &rest[tag_end + 1..];
+        let Some(p_close) = body_start.find("</p>") else { break };
+        let inner = &body_start[..p_close];
+        rest = &body_start[p_close + 4..];
+
+        let Some(begin) = xml_attr(attrs, "begin").and_then(|v| parse_ttml_time(&v)) else { continue };
+        let mut line_words = Vec::new();
+        if with_words && inner.contains("<span") {
+            let mut cur = inner;
+            while let Some(sp) = cur.find("<span") {
+                cur = &cur[sp + 5..];
+                let Some(sp_end) = cur.find('>') else { break };
+                let sp_attrs = &cur[..sp_end];
+                let after = &cur[sp_end + 1..];
+                let Some(sp_close) = after.find("</span>") else { break };
+                let text = strip_tags(&after[..sp_close]);
+                cur = &after[sp_close + 7..];
+                if sp_attrs.contains("x-translation") || sp_attrs.contains("x-roman") {
+                    continue;
+                }
+                if let (Some(wb), Some(we)) = (
+                    xml_attr(sp_attrs, "begin").and_then(|v| parse_ttml_time(&v)),
+                    xml_attr(sp_attrs, "end").and_then(|v| parse_ttml_time(&v)),
+                ) && !text.is_empty()
+                {
+                    let word_text = if cur.starts_with(' ') { format!("{text} ") } else { text };
+                    line_words.push((wb, we.max(wb), word_text));
+                }
+            }
+        }
+        let line_text = if !line_words.is_empty() {
+            line_words.iter().map(|w| w.2.as_str()).collect::<String>().trim().to_string()
+        } else {
+            strip_tags(inner).split_whitespace().collect::<Vec<_>>().join(" ")
+        };
+        if !line_text.is_empty() {
+            synced.push((begin, line_text));
+            words.push(line_words);
+        }
+    }
+    if synced.is_empty() {
+        return None;
+    }
+    let has_words = with_words && words.iter().any(|w| !w.is_empty());
+    let plain = synced.iter().map(|(_, l)| l.as_str()).collect::<Vec<_>>().join("\n");
+    Some(Lyrics {
+        synced,
+        plain,
+        source: tr("Fonte: Better Lyrics (TTML)").into(),
+        words: if has_words { words } else { vec![] },
+        translated: vec![],
+    })
+}
+
+fn better_lyrics(artist: &str, title: &str, dur: Option<u32>, with_words: bool) -> Option<Lyrics> {
+    if artist.trim().is_empty() || title.trim().is_empty() {
+        return None;
+    }
+    let mut url = format!("https://lyrics-api.boidu.dev/getLyrics?s={}&a={}", enc(title), enc(artist));
+    if let Some(d) = dur {
+        url += &format!("&d={d}");
+    }
+    let v = get_json(&url)?;
+    let ttml = v["ttml"].as_str()?;
+    parse_ttml(ttml, with_words)
+}
+
+fn translate_lines(lines: &[String], target_lang: &str) -> Vec<String> {
+    let tl = match target_lang {
+        "auto" => if crate::i18n::english() { "en" } else { "pt" },
+        other => other,
+    };
+    let mut out = vec![String::new(); lines.len()];
+    for (ci, slice) in lines.chunks(35).enumerate() {
+        let joined = slice.join("\n");
+        let url = format!(
+            "https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl={tl}&dt=t&q={}",
+            enc(&joined)
+        );
+        let Some(v) = get_json(&url) else { continue };
+        let Some(segs) = v.as_array().and_then(|a| a.first()).and_then(|s| s.as_array()) else { continue };
+        let mut combined = String::new();
+        for seg in segs {
+            if let Some(part) = seg.as_array().and_then(|a| a.first()).and_then(|p| p.as_str()) {
+                combined += part;
+            }
+        }
+        for (i, line) in combined.lines().enumerate() {
+            if let Some(slot) = out.get_mut(ci * 35 + i) {
+                let src = slice.get(i).map(|s| s.trim()).unwrap_or("");
+                if !line.trim().eq_ignore_ascii_case(src) {
+                    *slot = line.trim().to_string();
+                }
+            }
+        }
+    }
+    out
 }
 
 fn base64(s: &str) -> Vec<u8> {
@@ -308,6 +500,24 @@ mod tests {
         assert_eq!(k, [(1.0, vec![(1.0, 1.5, "Never ".to_string()), (1.5, 2.0, "gonna".to_string())])]);
         assert_eq!(base64("aGVsbG8="), b"hello");
         assert_eq!(loose("Never Gonna Give You Up (Remastered)"), "nevergonnagiveyouup");
+    }
 
+    #[test]
+    fn ttml_parses_word_timings_and_entities() {
+        let xml = r#"<tt><body><div>
+            <p begin="00:01.500" end="00:04.000"><span begin="00:01.500" end="00:02.100">Rock</span> <span begin="00:02.100" end="00:03.000">&amp; Roll</span></p>
+            <p begin="01:02.250" end="01:05.000">Plain line</p>
+        </div></body></tt>"#;
+        let l = parse_ttml(xml, true).unwrap();
+        assert_eq!(l.synced, [(1.5, "Rock & Roll".into()), (62.25, "Plain line".into())]);
+        assert_eq!(l.words[0].len(), 2);
+        assert_eq!(l.words[0][1].2, "& Roll");
+    }
+
+    #[test]
+    fn kugou_requires_artist() {
+        assert!(!kugou_matches("Hello", "", "hello", "adele"));
+        assert!(!kugou_matches("Hello", "Someone", "hello", ""));
+        assert!(kugou_matches("Hello", "Adele", "hello", "adele"));
     }
 }

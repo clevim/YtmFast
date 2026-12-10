@@ -395,8 +395,15 @@ pub fn line(ui: &Ui, text: &str, font: FontId, color: Color32, max_w: f32) -> Ar
     ui.painter().layout_job(job)
 }
 
+/// Snaps artwork pixel requests to discrete buckets to prevent resize download storms and share cache.
+fn snap_px(px: u32) -> u32 {
+    const BUCKETS: [u32; 7] = [64, 128, 256, 400, 640, 1080, 1600];
+    BUCKETS.iter().copied().find(|&b| b >= px).unwrap_or(1600)
+}
+
 /// Picks the smallest thumbnail covering `px`; Google image URLs get resized server side.
 fn img(t: &[Thumbnail], px: u32) -> Option<(String, Rect)> {
+    let px = snap_px(px);
     let th = t.iter().find(|t| t.width >= px).or(t.last())?;
     Some(img_src(&th.url, th.width, th.height, px))
 }
@@ -505,7 +512,7 @@ pub fn paint_cover(ui: &Ui, t: &[Thumbnail], rect: Rect, radius: u8) {
 
 /// Wide image cropped to fill `rect` (artist header), fading into the background at the bottom.
 pub fn paint_banner(ui: &Ui, t: &[Thumbnail], rect: Rect) {
-    let px = (rect.width() * ui.ctx().pixels_per_point()).ceil() as u32;
+    let px = snap_px((rect.width() * ui.ctx().pixels_per_point()).ceil() as u32);
     let Some(th) = t.iter().find(|t| t.width >= px).or(t.last()) else { return };
     // Google's server sends the whole original at the rect's width (the largest size YouTube lists
     // is 1080 wide, blurry on a wide window). Its proportions differ from the listed sizes, so the
@@ -680,6 +687,7 @@ pub enum RowClick {
     PlayNext,
     Enqueue,
     Radio,
+    CopyLink,
     Album,
     Artist(usize),
     Like,
@@ -700,24 +708,21 @@ pub struct RowCtx<'a> {
     pub show_album: bool,
     /// Offers move up/down and can be dragged.
     pub movable: bool,
+    pub selected: bool,
 }
 
-pub fn track_row(ui: &mut Ui, t: &TrackItem, playing: bool, rc: &RowCtx) -> Option<RowClick> {
-    track_row_at(ui, t, playing, rc).0
-}
-
-/// Like `track_row`, also returning where the row was laid out (for drag-and-drop targets).
-pub fn track_row_at(ui: &mut Ui, t: &TrackItem, playing: bool, rc: &RowCtx) -> (Option<RowClick>, Rect) {
+/// Draws a track row, returning click action, laid-out rect, and whether it is hovered.
+pub fn track_row_at(ui: &mut Ui, t: &TrackItem, playing: bool, rc: &RowCtx) -> (Option<RowClick>, Rect, bool) {
     let p = c();
     let row_h = if rc.compact { ROW_H_COMPACT } else { ROW_H };
     let w = ui.available_width();
     let sense = if rc.movable { Sense::click_and_drag() } else { Sense::click() };
     let (rect, resp) = ui.allocate_exact_size(vec2(w, row_h), sense);
     if !ui.is_rect_visible(rect) {
-        return (None, rect);
+        return (None, rect, false);
     }
     let menu_open = resp.context_menu_opened();
-    hover_bg(ui, &resp, rect, false, menu_open);
+    hover_bg(ui, &resp, rect, rc.selected, menu_open);
     let hovered = resp.hovered() || menu_open;
     let cy = rect.center().y;
     let painter = ui.painter();
@@ -754,7 +759,13 @@ pub fn track_row_at(ui: &mut Ui, t: &TrackItem, playing: bool, rc: &RowCtx) -> (
     };
     let title_w = if rc.compact { title_w * 0.6 } else { title_w };
     painter.galley(title_pos, line(ui, &t.name, medium(14.0), title_col, title_w), title_col);
-    let by_galley = line(ui, &by, regular(13.0), p.text2, if rc.compact { title_w * 0.6 } else { title_w });
+    let by_max = if rc.compact {
+        let right_edge = if album.is_some() { avail * 0.55 } else { avail };
+        (right_edge - title_w - 16.0).max(1.0)
+    } else {
+        title_w
+    };
+    let by_galley = line(ui, &by, regular(13.0), p.text2, by_max);
     let by_pos = by_pos.unwrap_or(pos2(x + title_w + 16.0, cy - 8.0));
     let by_rect = Rect::from_min_size(by_pos, by_galley.size());
     let on_artist = link_artist.is_some() && resp.hover_pos().is_some_and(|h| by_rect.contains(h));
@@ -775,6 +786,7 @@ pub fn track_row_at(ui: &mut Ui, t: &TrackItem, playing: bool, rc: &RowCtx) -> (
         painter.galley(pos2(rect.right() - 16.0 - g.size().x, cy - g.size().y / 2.0), g, p.text2);
     }
 
+    let is_hovered = resp.hovered();
     let mut out = None;
     if rc.movable && resp.drag_started() {
         out = Some(RowClick::DragStart);
@@ -802,6 +814,7 @@ pub fn track_row_at(ui: &mut Ui, t: &TrackItem, playing: bool, rc: &RowCtx) -> (
         }
         if item(ui, tr("Copiar link")) {
             ui.ctx().copy_text(crate::yt_url(t));
+            out = Some(RowClick::CopyLink);
         }
         ui.separator();
         if item(ui, if rc.liked { tr("Remover das curtidas") } else { tr("Curtir") }) {
@@ -837,16 +850,40 @@ pub fn track_row_at(ui: &mut Ui, t: &TrackItem, playing: bool, rc: &RowCtx) -> (
             out = Some(RowClick::Album);
         }
     });
-    (out, rect)
+    (out, rect, is_hovered)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum CardAct {
+    Open,
+    Play,
+    PlayNext,
+    Enqueue,
+    Radio,
+    CopyLink,
 }
 
 /// Square (or round, for artists) cover with title and subtitle underneath, as on YTM shelves.
 /// `stack` draws two sleeves behind the cover so playlists read differently from albums.
 pub fn card(ui: &mut Ui, t: &[Thumbnail], title: &str, sub: &str, size: f32, stack: bool, round: bool) -> Response {
+    card_ex(ui, t, title, sub, None, size, stack, round, false).0
+}
+
+pub fn card_ex(
+    ui: &mut Ui,
+    t: &[Thumbnail],
+    title: &str,
+    sub: &str,
+    link: Option<&str>,
+    size: f32,
+    stack: bool,
+    round: bool,
+    playable: bool,
+) -> (Response, Option<CardAct>) {
     let p = c();
     let (rect, resp) = ui.allocate_exact_size(vec2(size, size + 58.0), Sense::click());
     if !ui.is_rect_visible(rect) {
-        return resp;
+        return (resp, None);
     }
     let cr = Rect::from_min_size(rect.min + vec2(0.0, 10.0), vec2(size, size));
     if stack {
@@ -862,17 +899,52 @@ pub fn card(ui: &mut Ui, t: &[Thumbnail], title: &str, sub: &str, size: f32, sta
     }
     let hov = tilt_cover(ui, &resp, cr, t, radius, 0.28);
     let painter = ui.painter();
+    let play_circle = Rect::from_center_size(cr.right_bottom() - vec2(28.0, 28.0), vec2(36.0, 36.0));
     if hov > 0.01 && !round {
-        let b = Rect::from_center_size(cr.right_bottom() - vec2(28.0, 28.0), vec2(36.0, 36.0));
-        painter.circle_filled(b.center(), 18.0, Color32::from_black_alpha((hov * 200.0) as u8));
-        paint_icon(painter, Icon::Play, b.shrink(8.0), Color32::from_white_alpha((hov * 255.0) as u8));
+        painter.circle_filled(play_circle.center(), 18.0, Color32::from_black_alpha((hov * 200.0) as u8));
+        paint_icon(painter, Icon::Play, play_circle.shrink(8.0), Color32::from_white_alpha((hov * 255.0) as u8));
     }
     let align = |g: &Arc<Galley>| if round { cr.center().x - g.size().x / 2.0 } else { cr.left() };
     let tg = line(ui, title, medium(14.0), p.text, size);
     let sg = line(ui, sub, regular(13.0), p.text2, size);
     painter.galley(pos2(align(&tg), cr.bottom() + 8.0), tg, p.text);
     painter.galley(pos2(align(&sg), cr.bottom() + 28.0), sg, p.text2);
-    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+
+    let mut act = None;
+    if resp.clicked() {
+        let on_play = playable && !round && resp.interact_pointer_pos().is_some_and(|pos| play_circle.contains(pos));
+        act = Some(if on_play { CardAct::Play } else { CardAct::Open });
+    }
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    if playable || link.is_some() {
+        resp.context_menu(|ui| {
+            ui.set_min_width(190.0);
+            if ui.button(tr("Abrir")).clicked() {
+                act = Some(CardAct::Open);
+            }
+            if playable {
+                if ui.button(tr("Tocar")).clicked() {
+                    act = Some(CardAct::Play);
+                }
+                if ui.button(tr("Tocar a seguir")).clicked() {
+                    act = Some(CardAct::PlayNext);
+                }
+                if ui.button(tr("Adicionar à fila")).clicked() {
+                    act = Some(CardAct::Enqueue);
+                }
+                if ui.button(tr("Iniciar rádio")).clicked() {
+                    act = Some(CardAct::Radio);
+                }
+            }
+            if let Some(u) = link
+                && ui.button(tr("Copiar link")).clicked()
+            {
+                ui.ctx().copy_text(u.to_string());
+                act = Some(CardAct::CopyLink);
+            }
+        });
+    }
+    (resp, act)
 }
 
 pub fn section(ui: &mut Ui, title: &str) {

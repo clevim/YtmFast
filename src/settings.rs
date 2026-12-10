@@ -1,5 +1,6 @@
 //! Settings, on-disk locations and the small JSON files the app keeps between runs.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use rustypipe::model::{AlbumItem, MusicPlaylistItem, TrackItem};
@@ -10,7 +11,8 @@ fn dir(xdg: &str, fallback: &str, windows: &str) -> PathBuf {
     #[cfg(target_os = "macos")]
     let fallback = if fallback == ".cache" { "Library/Caches" } else { "Library/Application Support" };
     std::env::var_os(xdg)
-        .or_else(|| std::env::var_os(windows))
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os(windows).filter(|v| !v.is_empty()))
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(fallback))
         .join("ytmfast")
@@ -56,13 +58,20 @@ pub fn refresh_ytdlp(days_old: impl Fn(&str) -> Option<i64>) -> String {
     let Some(bundled) = bundled_ytdlp() else { return version(&ytdlp()) };
     let own = own_ytdlp();
     if !own.is_file() {
-        std::fs::create_dir_all(own.parent().unwrap_or(&own)).ok();
-        if std::fs::copy(&bundled, &own).is_ok() {
+        let dir = own.parent().unwrap_or(&own);
+        std::fs::create_dir_all(dir).ok();
+        let tmp = dir.join(format!(".ytdlp-{}.tmp", std::process::id()));
+        if std::fs::copy(&bundled, &tmp).is_ok() {
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(&own, std::fs::Permissions::from_mode(0o755)).ok();
+                std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).ok();
             }
+            if std::fs::rename(&tmp, &own).is_err() {
+                std::fs::remove_file(&tmp).ok();
+            }
+        } else {
+            std::fs::remove_file(&tmp).ok();
         }
     }
     let v = version(&own);
@@ -252,6 +261,36 @@ pub enum DeckStyle {
     Classic,
     /// A pale screen inked in one colour, like an old handheld.
     Lcd,
+    /// Full-bleed album cover (280x280) with controls revealed on hover.
+    Cover,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum NormalizeMode {
+    #[default]
+    Off,
+    /// Per-track gain compensation from YouTube's `loudnessDb` metadata (zero extra CPU).
+    LoudnessDb,
+    /// Real-time EBU R128 loudness normalization (`loudnorm` filter).
+    Dynamic,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum VisualizerMode {
+    #[default]
+    Bars,
+    Wave,
+    Radial,
+    Nebula,
+}
+
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+pub struct EqPreset {
+    pub name: String,
+    pub preamp_db: f32,
+    pub bands_db: [f32; 10],
 }
 
 pub const EQ_FREQS: [u32; 10] = [60, 170, 310, 600, 1000, 3000, 6000, 12000, 14000, 16000];
@@ -316,6 +355,27 @@ pub struct Settings {
     pub proxy: String,
     /// Browser the login was imported from; cookies are re-read from it on every start.
     pub login_browser: String,
+    pub normalize_mode: NormalizeMode,
+    /// Skip non-music segments on YouTube via SponsorBlock (opt-in).
+    pub sponsorblock: bool,
+    pub custom_eq_presets: Vec<EqPreset>,
+    /// Auto-EQ preset name per audio output device name.
+    pub device_eq: BTreeMap<String, String>,
+    /// Show a translated line beneath synced/plain lyrics when available (opt-in).
+    pub lyrics_translate: bool,
+    pub lyrics_translate_lang: String,
+    pub visualizer_mode: VisualizerMode,
+    /// Tint the interface subtly from the current track's cover palette.
+    pub dynamic_theme: bool,
+    /// Broadcast now playing to the local Discord client over IPC (opt-in).
+    pub discord_rpc: bool,
+    pub discord_app_id: String,
+    pub lastfm_api_key: String,
+    pub lastfm_api_secret: String,
+    pub lastfm_session_key: String,
+    pub lastfm_username: String,
+    /// Custom keyboard shortcuts keyed by action id.
+    pub shortcuts: BTreeMap<String, String>,
 }
 
 impl Default for Settings {
@@ -363,6 +423,21 @@ impl Default for Settings {
             listenbrainz_token: String::new(),
             proxy: String::new(),
             login_browser: String::new(),
+            normalize_mode: NormalizeMode::Off,
+            sponsorblock: false,
+            custom_eq_presets: Vec::new(),
+            device_eq: BTreeMap::new(),
+            lyrics_translate: false,
+            lyrics_translate_lang: "auto".into(),
+            visualizer_mode: VisualizerMode::Bars,
+            dynamic_theme: false,
+            discord_rpc: false,
+            discord_app_id: "1205122629699936256".into(),
+            lastfm_api_key: String::new(),
+            lastfm_api_secret: String::new(),
+            lastfm_session_key: String::new(),
+            lastfm_username: String::new(),
+            shortcuts: BTreeMap::new(),
         }
     }
 }
@@ -407,6 +482,29 @@ impl Settings {
         if !self.winamp_skin.is_empty() && !safe_name(&self.winamp_skin) {
             self.winamp_skin.clear();
         }
+        // Preserve legacy `normalize: true` configs that don't have `normalize_mode` yet.
+        if self.normalize && self.normalize_mode == NormalizeMode::Off {
+            self.normalize_mode = NormalizeMode::Dynamic;
+        }
+        self.normalize = self.normalize_mode != NormalizeMode::Off;
+        self.custom_eq_presets.truncate(32);
+        for p in &mut self.custom_eq_presets {
+            p.name = p.name.trim().chars().take(40).collect();
+            p.preamp_db = fin(p.preamp_db, -12.0, 12.0, 0.0);
+            for b in &mut p.bands_db {
+                *b = fin(*b, -12.0, 12.0, 0.0);
+            }
+        }
+        self.custom_eq_presets.retain(|p| !p.name.is_empty());
+        if !matches!(self.lyrics_translate_lang.as_str(), "auto" | "pt" | "en" | "es") {
+            self.lyrics_translate_lang = "auto".into();
+        }
+        if !self.discord_app_id.chars().all(|c| c.is_ascii_digit()) {
+            self.discord_app_id = "1205122629699936256".into();
+        }
+        self.lastfm_api_key.retain(|c| c.is_ascii_alphanumeric());
+        self.lastfm_api_secret.retain(|c| c.is_ascii_alphanumeric());
+        self.lastfm_session_key.retain(|c| c.is_ascii_alphanumeric());
     }
     pub fn save(&self) {
         write_json(&Self::path(), self);
@@ -438,6 +536,18 @@ pub const HISTORY_MAX: usize = 500;
 
 pub fn history_path() -> PathBuf {
     state_dir().join("history.json")
+}
+
+pub fn searches_path() -> PathBuf {
+    state_dir().join("searches.json")
+}
+
+pub fn lyrics_offsets_path() -> PathBuf {
+    state_dir().join("lyrics_offsets.json")
+}
+
+pub fn scrobble_queue_path() -> PathBuf {
+    state_dir().join("scrobble_queue.json")
 }
 
 /// Last known library, shown instantly on startup while the fresh copy loads.

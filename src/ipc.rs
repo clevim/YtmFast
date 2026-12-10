@@ -23,6 +23,13 @@ Comandos (controlam o app aberto):
   volume <0-100>, volume-up, volume-down, mute
   shuffle, repeat, like, show, quit
   now-playing [--raw]    faixa atual (--raw: JSON)
+  lyrics [--raw]         letra da faixa atual
+  queue [--raw]          fila de reprodução atual
+  enqueue <link|id>      adiciona faixa ao fim da fila
+  play-next <link|id>    adiciona faixa logo após a atual
+  play-query <busca>     busca e toca o primeiro resultado
+  sleep <minutos|off>    temporizador para pausar automaticamente
+  follow                 emite eventos JSON em tempo real (stdout)
   play-uri <link>        toca um link
   --tray                 inicia escondido na bandeja
 ";
@@ -40,6 +47,13 @@ Commands (control the running app):
   volume <0-100>, volume-up, volume-down, mute
   shuffle, repeat, like, show, quit
   now-playing [--raw]    current track (--raw: JSON)
+  lyrics [--raw]         lyrics for the current track
+  queue [--raw]          current playback queue
+  enqueue <link|id>      append track to queue
+  play-next <link|id>    insert track next in queue
+  play-query <query>     search and play top match
+  sleep <minutes|off>    sleep timer to pause automatically
+  follow                 stream live JSON player events to stdout
   play-uri <link>        play a link
   --tray                 start hidden in the tray
 ";
@@ -48,9 +62,10 @@ pub fn help() -> &'static str {
     if crate::i18n::english() { HELP_EN } else { HELP }
 }
 
-const VERBS: [&str; 19] = [
+const VERBS: [&str; 26] = [
     "play-pause", "play", "pause", "stop", "next", "previous", "seek", "seek-to", "volume", "volume-up", "volume-down",
-    "mute", "shuffle", "repeat", "like", "show", "quit", "now-playing", "play-uri",
+    "mute", "shuffle", "repeat", "like", "show", "quit", "now-playing", "play-uri", "lyrics", "queue", "enqueue",
+    "play-next", "play-query", "sleep", "follow",
 ];
 const MAX_LINE: u64 = 4096;
 
@@ -126,7 +141,35 @@ fn request(line: &str) -> Option<String> {
     writeln!(stream, "{line}").ok()?;
     let mut out = String::new();
     stream.take(1 << 20).read_to_string(&mut out).ok()?;
-    Some(out)
+    (!out.is_empty()).then_some(out)
+}
+
+fn follow_stream() -> Option<()> {
+    #[cfg(unix)]
+    let mut stream = {
+        let path = socket_path();
+        if !path.parent().is_some_and(dir_is_ours) {
+            return None;
+        }
+        std::os::unix::net::UnixStream::connect(path).ok()?
+    };
+    #[cfg(windows)]
+    let (mut stream, token) = {
+        let key = std::fs::read_to_string(key_path()).ok()?;
+        let (port, token) = key.trim().split_once(' ')?;
+        (std::net::TcpStream::connect(("127.0.0.1", port.parse::<u16>().ok()?)).ok()?, token.to_string())
+    };
+    #[cfg(windows)]
+    writeln!(stream, "{token}").ok()?;
+    writeln!(stream, "follow").ok()?;
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    while reader.read_line(&mut line).is_ok_and(|n| n > 0) {
+        print!("{line}");
+        let _ = std::io::stdout().flush();
+        line.clear();
+    }
+    Some(())
 }
 
 /// Handles the command line before the UI starts. Some(code) = done, exit with it.
@@ -150,6 +193,15 @@ pub fn client(args: &[String]) -> Option<i32> {
     if !VERBS.contains(&first.as_str()) {
         eprint!("{}", tf!("Comando desconhecido: {}\n\n{}", first, help()));
         return Some(2);
+    }
+    if first == "follow" {
+        return match follow_stream() {
+            Some(()) => Some(0),
+            None => {
+                eprintln!("{}", tr("O YtmFast não está aberto."));
+                Some(1)
+            }
+        };
     }
     match request(&args.join(" ")) {
         Some(reply) => {
@@ -215,6 +267,23 @@ pub fn serve(tx: Sender<Msg>, waker: Waker) {
             }
             let mut line = String::new();
             if reader.read_line(&mut line).is_err() {
+                continue;
+            }
+            if line.trim() == "follow" {
+                let (ev_tx, ev_rx) = channel::<String>();
+                if tx.send(Msg::Follow(ev_tx)).is_err() {
+                    break;
+                }
+                waker.wake();
+                std::thread::spawn(move || {
+                    let mut stream = stream;
+                    stream.set_write_timeout(Some(Duration::from_secs(2))).ok();
+                    while let Ok(ev) = ev_rx.recv() {
+                        if writeln!(stream, "{ev}").is_err() || stream.flush().is_err() {
+                            break;
+                        }
+                    }
+                });
                 continue;
             }
             let (reply_tx, reply_rx) = channel();

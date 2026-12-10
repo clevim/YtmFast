@@ -27,6 +27,10 @@ enum State {
 pub struct Fader {
     mpv: Mpv,
     state: State,
+    applied_gen: Option<u64>,
+    last_vol: f64,
+    last_mute: bool,
+    last_base_gain: f64,
 }
 
 /// What the main player is doing this tick.
@@ -35,9 +39,14 @@ pub struct Now<'a> {
     pub paused: bool,
     pub time: f64,
     pub dur: f64,
+    pub vol: f64,
+    pub muted: bool,
+    pub settings_gen: u64,
+    pub base_gain_db: f64,
+    pub next_gain_db: f64,
     pub current: Option<&'a str>,
-    /// (id, url) of the track after the current one.
-    pub next: Option<(&'a str, String)>,
+    /// (id, stream_or_page_url, user_agent) of the track after the current one.
+    pub next: Option<(&'a str, String, String)>,
 }
 
 fn gain_db(amplitude: f64) -> f64 {
@@ -65,23 +74,26 @@ impl Fader {
         Some(Display { k, from, time, dur })
     }
 
+    pub fn active(&self) -> bool {
+        matches!(self.state, State::Fading { .. } | State::Handoff { .. })
+    }
+
     pub fn new() -> Option<Self> {
-        let mpv = Mpv::with_initializer(|i| {
-            i.set_property("vid", "no")?;
-            i.set_property("video", "no")?;
-            i.set_property("ytdl", "yes")?;
-            i.set_property("idle", "yes")?;
-            // Not "ytmfast": the Winamp analyser captures that node only.
-            i.set_property("audio-client-name", "ytmfast-crossfade")?;
-            Ok(())
+        // Not "ytmfast": the Winamp analyser captures that node only.
+        let mpv = audio::init_mpv("ytmfast-crossfade", None, false).ok()?;
+        Some(Self {
+            mpv,
+            state: State::Idle,
+            applied_gen: None,
+            last_vol: -1.0,
+            last_mute: false,
+            last_base_gain: 0.0,
         })
-        .ok()?;
-        Some(Self { mpv, state: State::Idle })
     }
 
     fn abort(&mut self, main: &Mpv) {
         if !matches!(self.state, State::Idle) {
-            main.set_property("volume-gain", 0.0).ok();
+            main.set_property("volume-gain", self.last_base_gain).ok();
             self.mpv.command("stop", &[]).ok();
             self.state = State::Idle;
         }
@@ -95,50 +107,72 @@ impl Fader {
     pub fn tick(&mut self, main: &Mpv, s: &Settings, now: Now) {
         let secs = f64::from(s.crossfade_secs);
         let left = now.dur - now.time;
-        // The helper follows the main volume and mute.
+        self.last_base_gain = now.base_gain_db;
+        // The helper follows the main volume and mute only when they change.
         if !matches!(self.state, State::Idle) {
-            self.mpv.set_property("volume", main.get_property::<f64>("volume").unwrap_or(100.0)).ok();
-            self.mpv.set_property("mute", main.get_property::<bool>("mute").unwrap_or(false)).ok();
+            if (self.last_vol - now.vol).abs() > 0.01 {
+                self.mpv.set_property("volume", now.vol).ok();
+                self.last_vol = now.vol;
+            }
+            if self.last_mute != now.muted {
+                self.mpv.set_property("mute", now.muted).ok();
+                self.last_mute = now.muted;
+            }
         }
         match std::mem::replace(&mut self.state, State::Idle) {
             State::Idle => {
-                let Some((id, url)) = now.next else { return };
+                let Some((id, url, ua)) = now.next else { return };
                 if secs > 0.0 && !now.paused && now.dur > secs * 2.0 + 5.0 && now.time > 1.0 && left <= secs + LEAD && left > secs {
-                    audio::apply(&self.mpv, s);
-                    self.mpv.set_property("loop-file", "no").ok();
-                    self.mpv.set_property("loop-playlist", "no").ok();
+                    if self.applied_gen != Some(now.settings_gen) {
+                        audio::apply(&self.mpv, s);
+                        self.mpv.set_property("loop-file", "no").ok();
+                        self.mpv.set_property("loop-playlist", "no").ok();
+                        self.applied_gen = Some(now.settings_gen);
+                    }
+                    self.mpv.set_property("volume", now.vol).ok();
+                    self.mpv.set_property("mute", now.muted).ok();
+                    self.last_vol = now.vol;
+                    self.last_mute = now.muted;
                     self.mpv.set_property("pause", true).ok();
                     self.mpv.set_property("volume-gain", SILENT).ok();
-                    self.mpv.command("loadfile", &[&url, "replace"]).ok();
+                    if !ua.is_empty() && !ua.contains([',', '=']) {
+                        let opt = format!("user-agent={ua}");
+                        self.mpv.command("loadfile", &[&url, "replace", "-1", &opt]).ok();
+                    } else {
+                        self.mpv.command("loadfile", &[&url, "replace"]).ok();
+                    }
                     self.state = State::Armed { id: id.to_string(), from: now.pos };
                 }
             }
             State::Armed { id, from } => {
                 self.state = State::Armed { id: id.clone(), from };
-                if now.pos != from || now.paused || now.next.is_none_or(|(n, _)| n != id) || left > secs + LEAD + 2.0 {
+                if now.pos != from || now.paused || now.next.is_none_or(|(n, _, _)| n != id) || left > secs + LEAD + 2.0 {
                     return self.abort(main);
                 }
                 if left <= secs {
-                    self.mpv.set_property("pause", false).ok();
-                    self.state = State::Fading { id, from, k: 0.0 };
+                    // Only begin fading out the main track if the helper actually loaded the next track.
+                    if self.mpv.get_property::<f64>("duration").unwrap_or(0.0) > 0.0 {
+                        self.mpv.set_property("pause", false).ok();
+                        self.state = State::Fading { id, from, k: 0.0 };
+                    }
                 }
             }
             State::Fading { id, from, .. } => {
                 self.state = State::Fading { id: id.clone(), from, k: 0.0 };
                 if now.pos == from {
-                    // Seeked back out of the fade, or paused: drop it.
-                    if now.paused || left > secs + 1.0 {
+                    // Seeked back out of the fade, paused, or next track changed/removed: drop it.
+                    if now.paused || left > secs + 1.0 || now.next.is_none_or(|(n, _, _)| n != id) {
                         return self.abort(main);
                     }
                     // Equal-power curves: the sum stays about as loud as one track.
                     let frac = ((secs - left) / secs).clamp(0.0, 1.0);
                     self.state = State::Fading { id: id.clone(), from, k: frac as f32 };
                     let k = frac * std::f64::consts::FRAC_PI_2;
-                    main.set_property("volume-gain", gain_db(k.cos())).ok();
-                    self.mpv.set_property("volume-gain", gain_db(k.sin())).ok();
+                    main.set_property("volume-gain", (now.base_gain_db + gain_db(k.cos())).max(SILENT)).ok();
+                    self.mpv.set_property("volume-gain", (now.next_gain_db + gain_db(k.sin())).max(SILENT)).ok();
                 } else if now.current == Some(id.as_str()) {
                     // Main moved on (track ended, or Next): muted until it catches up with the helper.
-                    self.mpv.set_property("volume-gain", 0.0).ok();
+                    self.mpv.set_property("volume-gain", now.next_gain_db).ok();
                     main.set_property("volume-gain", SILENT).ok();
                     self.state = State::Handoff { id, target: None, since: Instant::now(), from };
                 } else {
