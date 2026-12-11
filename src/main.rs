@@ -1,5 +1,7 @@
 // A GUI program on Windows: no console window behind it (commands attach to the caller's, see main).
 #![cfg_attr(windows, windows_subsystem = "windows")]
+// Backends already wired whose settings UI (key bindings, visualizer, multi-select) is still to come.
+#![allow(dead_code)]
 #[macro_use]
 mod i18n;
 mod audio;

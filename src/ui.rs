@@ -869,6 +869,7 @@ pub fn card(ui: &mut Ui, t: &[Thumbnail], title: &str, sub: &str, size: f32, sta
     card_ex(ui, t, title, sub, None, size, stack, round, false).0
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn card_ex(
     ui: &mut Ui,
     t: &[Thumbnail],
