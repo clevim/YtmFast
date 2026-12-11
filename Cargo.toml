@@ -1,6 +1,6 @@
 [package]
 name = "ytmfast"
-version = "0.1.1"
+version = "0.1.2"
 license = "MIT"
 description = "A native YouTube Music client"
 repository = "https://github.com/clevim/YtmFast"
@@ -10,12 +10,12 @@ edition = "2024"
 
 [dependencies]
 # Inflates KuGou's word-timed lyrics (already in the build through png).
-miniz_oxide = "0.8"
+miniz_oxide = "0.9"
 eframe = { version = "0.36.2", default-features = false, features = ["accesskit", "default_fonts", "glow", "wayland", "x11"] }
 egui_extras = { version = "0.36.2", features = ["image"] }
 ehttp = "0.7.1"
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "webp", "bmp"] }
-libmpv2 = "6.0.0"
+libmpv2 = "7.0.1"
 libmpv2-sys = "4.0.1"
 # rustls with the system's certificates, like the rest of the app: one TLS stack, no OpenSSL to
 # link (or to depend on in the packages).
@@ -31,7 +31,7 @@ ksni = "0.3.6"
 zbus = "5.19"
 # Reads the Firefox-family cookie database directly (the system's libsqlite3, which Firefox uses
 # too), instead of starting yt-dlp on every launch to refresh the login.
-rusqlite = "0.37"
+rusqlite = "0.44"
 
 [target.'cfg(not(target_os = "linux"))'.dependencies]
 # Windows / macOS media controls; Linux has its own MPRIS (src/mpris.rs).

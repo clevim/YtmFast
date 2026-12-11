@@ -227,7 +227,7 @@ impl App {
             let fg2 = Color32::from_white_alpha((185.0 * alpha) as u8);
             let expand_r = Rect::from_min_size(pos2(full.right() - 28.0, full.top() + 8.0), vec2(20.0, 20.0));
             let eresp = ui.interact(expand_r, ui.id().with("cover-expand"), Sense::click());
-            ui::paint_icon(ui.painter(), Icon::Shrink, expand_r.shrink(3.0), fg);
+            ui::paint_icon(ui.painter(), Icon::Collapse, expand_r.shrink(3.0), fg);
             if eresp.on_hover_text(crate::i18n::tr("Janela completa")).clicked() {
                 self.acts.push(Act::Mini(false));
             }

@@ -2,7 +2,7 @@
 
 use eframe::egui::{self, Align, Color32, Key, Layout, pos2, vec2};
 
-use crate::i18n::{tf, tr};
+use crate::i18n::tr;
 use crate::theme::c;
 use crate::ui;
 use crate::{Act, App, View};
@@ -86,7 +86,7 @@ impl App {
         }
 
         let p = c();
-        let screen = ctx.available_rect();
+        let screen = ctx.content_rect();
         egui::Area::new(egui::Id::new("cmd-palette-scrim"))
             .order(egui::Order::Middle)
             .fixed_pos(screen.min)
@@ -105,7 +105,7 @@ impl App {
             .fixed_pos(pos2(screen.center().x - 260.0, screen.top() + 88.0))
             .fixed_size(vec2(520.0, 0.0))
             .frame(
-                egui::Frame::window(ctx.style().as_ref())
+                egui::Frame::window(&ctx.global_style())
                     .fill(p.bar)
                     .stroke(egui::Stroke::new(1.0, p.line))
                     .corner_radius(12.0)

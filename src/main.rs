@@ -18,6 +18,7 @@ mod lyrics;
 mod login;
 mod notify;
 mod palette;
+mod extras;
 #[cfg(target_os = "linux")]
 mod pcm;
 mod prefetch;
@@ -973,6 +974,7 @@ impl App {
             self.announced.clear();
         }
         self.last_time = self.pl.time;
+        self.tick_extras();
         self.crossfade();
         self.sync_os();
         // Windowed prefetch ahead and behind: [pos+1, pos+2, pos-1].
@@ -1149,43 +1151,7 @@ impl App {
                 });
                 return Ok(());
             }
-            ipc::Link::Playlist(id) => {
-                self.play_gen += 1;
-                let g = self.play_gen;
-                let (tx, waker) = (self.tx.clone(), self.waker.clone());
-                self.spawn(async move {
-                    let mut pl = match q.music_playlist(&id).await {
-                        Ok(p) => p,
-                        Err(e) => {
-                            let mut first = true;
-                            rawlist::load(&q, &id, 2000, |_, tracks| {
-                                let sent = if std::mem::take(&mut first) { tx.send(Msg::PlayNow(g, tracks)) } else { tx.send(Msg::PlayAppend(g, tracks)) };
-                                waker.wake();
-                                sent.is_ok()
-                            })
-                            .await
-                            .map_err(|_| e)?;
-                            return Ok(Msg::Quiet);
-                        }
-                    };
-                    let first = std::mem::take(&mut pl.tracks.items);
-                    let mut seen = first.len();
-                    tx.send(Msg::PlayNow(g, first)).ok();
-                    waker.wake();
-                    while seen < 2000 && pl.tracks.ctoken.is_some() {
-                        if pl.tracks.extend(&q).await.is_err() || pl.tracks.items.is_empty() {
-                            break;
-                        }
-                        let more = std::mem::take(&mut pl.tracks.items);
-                        seen += more.len();
-                        if tx.send(Msg::PlayAppend(g, more)).is_err() {
-                            break;
-                        }
-                        waker.wake();
-                    }
-                    Ok(Msg::Quiet)
-                });
-            }
+            ipc::Link::Playlist(id) => self.play_list_now(id, tr("playlist").into(), false),
         }
         self.status = tr("Abrindo link…").into();
         Ok(())
@@ -1253,7 +1219,13 @@ impl App {
                 }
                 self.show_window();
             }
-            other => return err(&tf!("comando desconhecido: {}", other)),
+            other => {
+                let rest = line.trim().strip_prefix(other).unwrap_or("").trim();
+                match self.ipc_extra(other, rest) {
+                    Some(answer) => return answer,
+                    None => return err(&tf!("comando desconhecido: {}", other)),
+                }
+            }
         }
         "ok".into()
     }
@@ -1431,28 +1403,26 @@ impl App {
                     waker.wake();
                     return Ok(());
                 }
-                let mut pl = match q.music_playlist(&id).await {
-                    Ok(p) => p,
-                    Err(e) => {
-                        // rustypipe can't read some pages YouTube serves; read the raw one instead.
-                        let (tx2, waker2, id2) = (tx.clone(), waker.clone(), id.clone());
-                        let mut head = None;
-                        rawlist::load(&q, &id, 2000, |h, tracks| {
-                            let sent = match h {
-                                Some(h) => {
-                                    head = Some(());
-                                    tx2.send(Msg::List(g, List { radio_id: Some(id2.clone()), id: id2.clone(), kind: ListKind::Playlist, title: if h.name.is_empty() { name.clone() } else { h.name }, cover: h.cover, tracks, set_ids: vec![] }))
-                                }
-                                None => tx2.send(Msg::ListMore(g, id2.clone(), tracks)),
-                            };
-                            waker2.wake();
-                            sent.is_ok()
-                        })
-                        .await
-                        .map_err(|_| e)?;
-                        return head.map(|_| ()).ok_or_else(|| Error::Extraction(rustypipe::error::ExtractionError::NotFound { id: id.clone(), msg: "no tracks".into() }));
-                    }
-                };
+                // Raw page first: rustypipe can't parse many pages YouTube serves, and it retries
+                // that error twice (~4 s of sleeps and 1 MB downloads) before giving up.
+                let mut head = false;
+                let (tx2, waker2, id2) = (tx.clone(), waker.clone(), id.clone());
+                let raw = rawlist::load(&q, &id, 2000, |h, tracks| {
+                    let sent = match h {
+                        Some(h) => {
+                            head = true;
+                            tx2.send(Msg::List(g, List { radio_id: Some(id2.clone()), id: id2.clone(), kind: ListKind::Playlist, title: if h.name.is_empty() { name.clone() } else { h.name }, cover: h.cover, tracks, set_ids: vec![] }))
+                        }
+                        None => tx2.send(Msg::ListMore(g, id2.clone(), tracks)),
+                    };
+                    waker2.wake();
+                    sent.is_ok()
+                })
+                .await;
+                if head {
+                    return Ok(());
+                }
+                let mut pl = q.music_playlist(&id).await.map_err(|e| raw.err().unwrap_or(e))?;
                 let first = std::mem::take(&mut pl.tracks.items);
                 let mut seen = first.len();
                 tx.send(Msg::List(g, List { radio_id: Some(id.clone()), id: id.clone(), kind: ListKind::Playlist, title: pl.name, cover: pl.thumbnail, tracks: first, set_ids: vec![] })).ok();
@@ -1500,20 +1470,18 @@ impl App {
             if is_mix {
                 return Ok(Msg::PlayNow(g, q.music_radio(&id).await?.items));
             }
-            let mut pl = match q.music_playlist(&id).await {
-                Ok(p) => p,
-                Err(e) => {
-                    let mut first = true;
-                    rawlist::load(&q, &id, 2000, |_, tracks| {
-                        let sent = if std::mem::take(&mut first) { tx.send(Msg::PlayNow(g, tracks)) } else { tx.send(Msg::PlayAppend(g, tracks)) };
-                        waker.wake();
-                        sent.is_ok()
-                    })
-                    .await
-                    .map_err(|_| e)?;
-                    return Ok(Msg::Quiet);
-                }
-            };
+            // Raw page first, see open_list.
+            let mut first = true;
+            let raw = rawlist::load(&q, &id, 2000, |_, tracks| {
+                let sent = if std::mem::take(&mut first) { tx.send(Msg::PlayNow(g, tracks)) } else { tx.send(Msg::PlayAppend(g, tracks)) };
+                waker.wake();
+                sent.is_ok()
+            })
+            .await;
+            if !first {
+                return Ok(Msg::Quiet);
+            }
+            let mut pl = q.music_playlist(&id).await.map_err(|e| raw.err().unwrap_or(e))?;
             let first = std::mem::take(&mut pl.tracks.items);
             let mut seen = first.len();
             tx.send(Msg::PlayNow(g, first)).ok();
@@ -1565,8 +1533,8 @@ impl App {
         self.lyrics = Some((t.id.clone(), None));
         // Lyrics are public: no login needed (an expired one would only make this fail).
         let q = self.rp.query();
-        let words = self.s.lyrics_words;
-        self.spawn(async move { Ok(Msg::Lyrics(g, t.id.clone(), lyrics::fetch(&q, &t, words).await)) });
+        let (words, translate, lang) = (self.s.lyrics_words, self.s.lyrics_translate, self.s.lyrics_translate_lang.clone());
+        self.spawn(async move { Ok(Msg::Lyrics(g, t.id.clone(), lyrics::fetch(&q, &t, words, translate, &lang).await)) });
     }
 
     /// The lyrics nudge for the playing track (0 for any other).
@@ -1937,8 +1905,14 @@ impl App {
                 self.mpv.command("playlist-play-index", &[&i.to_string()]).ok();
                 self.mpv.set_property("pause", false).ok();
             }
-            Act::Unqueue(i) => self.unqueue(i),
-            Act::ClearQueue => self.set_upcoming(vec![]),
+            Act::Unqueue(i) => {
+                self.undo = Some(UndoAction::QueueRestore(self.queue.clone(), self.pl.pos));
+                self.unqueue(i);
+            }
+            Act::ClearQueue => {
+                self.undo = Some(UndoAction::QueueRestore(self.queue.clone(), self.pl.pos));
+                self.set_upcoming(vec![]);
+            }
             Act::Playlist(id, name) => self.open_list(id, name, false),
             Act::Album(id, name) => self.open_list(id, name, true),
             Act::PlayList(id, name, album) => self.play_list_now(id, name, album),
@@ -1959,7 +1933,10 @@ impl App {
             }
             Act::Like(t) => self.toggle_like(t),
             Act::AddTo(p, t) => self.add_to(p, t),
-            Act::Remove(i, t) => self.remove_from_list(i, t),
+            Act::Remove(i, t) => {
+                self.undo = Some(UndoAction::PlaylistRestore(self.list.id.clone(), t.clone()));
+                self.remove_from_list(i, t);
+            }
             Act::Move(from, to) => self.move_in_list(from, to),
             Act::QueueMove(from, to) => self.move_in_queue(from, to),
             Act::CreatePlaylist(title, ids) => {
@@ -2065,6 +2042,19 @@ impl App {
                     waker.wake();
                 });
             }
+            Act::SwitchAudioVideo => self.switch_audio_video(),
+            Act::BatchEnqueue(t) => self.enqueue(t),
+            Act::BatchPlayNext(t) => self.batch_play_next(t),
+            Act::BatchAddTo(p, t) => self.batch_add_to(p, t),
+            Act::BatchRemove(rows) => self.batch_remove(rows),
+            Act::PlayListNext(id, name, album) => self.queue_list(id, name, album, true),
+            Act::EnqueueList(id, name, album) => self.queue_list(id, name, album, false),
+            Act::Undo => self.undo(),
+            Act::SleepTimer(m) => self.set_sleep(m),
+            Act::SleepEndTrack => self.sleep_at_track_end(),
+            Act::LastFmStartAuth => self.lastfm_start(),
+            Act::LastFmCompleteAuth => self.lastfm_complete(),
+            Act::LastFmDisconnect => self.lastfm_disconnect(),
             Act::Toast(msg) => self.status = tr(msg).into(),
             Act::Quit => {
                 self.quitting = true;
@@ -2212,6 +2202,10 @@ impl App {
                 | Msg::PlayAppend(..)
                 | Msg::TrackHydrated(..)
                 | Msg::Heat(..)
+                | Msg::Loudness(..)
+                | Msg::Sponsor(..)
+                | Msg::Follow(..)
+                | Msg::PlayNextBatch(..)
                 | Msg::Quiet
         ) {
             #[cfg(target_os = "linux")]
@@ -2344,6 +2338,17 @@ impl App {
                 });
             }
             Msg::Quiet => {}
+            Msg::Loudness(id, db) => self.on_loudness(id, db),
+            Msg::Sponsor(id, segs) => self.on_sponsor(id, segs),
+            Msg::Follow(f) => self.add_follower(f),
+            Msg::LastFmToken(r) => self.lastfm_token(r),
+            Msg::LastFmSession(r) => self.lastfm_session(r),
+            Msg::AltTrackFound(origin, found, video) => self.alt_found(origin, found, video),
+            Msg::PlayNextBatch(g, t) => {
+                if g == self.play_gen {
+                    self.batch_play_next(t);
+                }
+            }
             Msg::Heat(id, h) => {
                 if self.heat.as_ref().is_some_and(|(cur, _)| *cur == id) {
                     self.heat = Some((id, h));
@@ -2465,6 +2470,9 @@ impl App {
                             p.want_fast(&self.s, &v.id);
                         }
                         // A different recording: it replaces the track, then its picture is added.
+                        if let Some(cur) = self.current().cloned() {
+                            self.video_alt = Some((v.id.clone(), cur));
+                        }
                         self.swap_current(v);
                         self.video_on = true;
                         self.video_for = None;
@@ -2528,6 +2536,7 @@ impl App {
         if self.fader.is_none() {
             self.fader = crossfade::Fader::new();
         }
+        let next_gain = usize::try_from(self.pl.pos).ok().and_then(|p| self.queue.get(p + 1)).map_or(0.0, |t| self.gain_for(&t.id));
         let Some(f) = self.fader.as_mut() else { return };
         let pos = usize::try_from(self.pl.pos).ok();
         let next = pos.and_then(|p| self.queue.get(p + 1)).map(|t| {
@@ -2546,6 +2555,8 @@ impl App {
             vol: self.pl.vol,
             muted: self.pl.muted,
             settings_gen: self.settings_gen,
+            base_gain_db: self.base_gain_db,
+            next_gain_db: next_gain,
             current: pos.and_then(|p| self.queue.get(p)).map(|t| t.id.as_str()),
             next,
         };
@@ -2570,6 +2581,7 @@ impl App {
         }
         let track_changed = self.last.0 != pos || self.last.2 != id;
         self.last = (pos, paused, id);
+        self.announce();
         // Tray hover: title and artist.
         if let Some(tray) = &self.tray {
             let (title, mut desc) = match self.current() {
@@ -2603,11 +2615,9 @@ impl App {
             self.announced = t.id.clone();
             // Only when the window isn't in front: there the song is on screen already.
             if self.s.notify_track && !self.ctx.input(|i| i.viewport().focused.unwrap_or(false)) {
-                notify::track(&self.rt, t.name.clone(), ui::artists(&t));
+                notify::track(&self.rt, t.name.clone(), ui::artists(&t), None);
             }
-            if !self.s.listenbrainz_token.trim().is_empty() {
-                scrobble::now_playing(&self.s.listenbrainz_token, &t);
-            }
+            scrobble::now_playing(&self.s, &t);
         }
         let track = usize::try_from(pos).ok().and_then(|i| self.queue.get(i));
         let Some(c) = self.controls.as_mut() else { return };
@@ -2635,7 +2645,7 @@ impl App {
     /// with a token, to ListenBrainz.
     fn record_history(&mut self) {
         let p = &self.pl;
-        let scrobble = !self.s.listenbrainz_token.trim().is_empty();
+        let scrobble = !self.s.listenbrainz_token.trim().is_empty() || (!self.s.lastfm_api_key.is_empty() && !self.s.lastfm_session_key.is_empty());
         if !(self.s.history || scrobble) || p.pos < 0 || self.recorded_seq == self.play_seq || p.dur <= 0.0 || p.time < (p.dur / 2.0).min(30.0) {
             return;
         }
@@ -2643,7 +2653,7 @@ impl App {
         let started = now_secs().saturating_sub(p.time as u64);
         if let Some(t) = self.current().cloned() {
             if scrobble {
-                scrobble::listen(&self.s.listenbrainz_token, &t, started);
+                scrobble::listen(&self.s, &t, started);
             }
             if !self.s.history {
                 return;
@@ -2677,6 +2687,9 @@ impl App {
             i18n::apply(&self.s.language);
             self.cached_devices = None;
             self.load_home();
+        }
+        if self.s.discord_rpc != self.applied.discord_rpc || self.s.discord_app_id != self.applied.discord_app_id {
+            self.last = (-2, true, String::new());
         }
         if self.s.autostart_tray != self.applied.autostart_tray {
             settings::set_autostart(self.s.autostart_tray);
@@ -2791,6 +2804,9 @@ impl App {
     /// Runs before each frame: playback state, OS controls, messages.
     fn logic(&mut self, ctx: &egui::Context) {
         self.tick();
+        if ctx.input_mut(|i| !i.modifiers.shift && i.consume_key(egui::Modifiers::COMMAND, egui::Key::K)) {
+            self.palette.toggle();
+        }
         self.sync_theme();
         // Every 10 s: drop artwork unseen for 2 min, and keep decoded artwork under 24 MiB.
         let now = ctx.input(|i| i.time);
@@ -2902,6 +2918,7 @@ impl eframe::App for Host {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         if let Some(app) = self.app.as_mut() {
             app.draw(ui, frame);
+            app.palette_modal(ui.ctx());
             app.transition.paint(ui.ctx());
             for act in std::mem::take(&mut app.acts) {
                 app.apply(act);

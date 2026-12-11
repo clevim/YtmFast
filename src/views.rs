@@ -1058,7 +1058,7 @@ impl App {
 
     fn row_ctx<'a>(&'a self, t: &TrackItem, removable: bool, show_album: bool) -> RowCtx<'a> {
         let playlists: &[rustypipe::model::MusicPlaylistItem] = if self.logged_in { &self.lib.0 } else { &[] };
-        RowCtx { liked: self.liked.contains(&t.id), playlists, removable, compact: self.s.tracklist_compact, show_album, movable: false }
+        RowCtx { liked: self.liked.contains(&t.id), playlists, removable, compact: self.s.tracklist_compact, show_album, movable: false, selected: false }
     }
 
     /// Maps a row click to an action. Move / drag clicks need the row index: callers handle them.

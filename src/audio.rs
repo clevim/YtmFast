@@ -192,17 +192,13 @@ pub fn yt_player_direct(id: &str, quality: Quality) -> Option<DirectStreams> {
 }
 
 pub fn ytdl_raw_options(s: &Settings) -> String {
+    // Anonymous: the saved login's cookies make yt-dlp fail ("Requested format is not available").
     let mut o = vec![
         "ignore-config=".into(),
         "no-write-subs=".into(),
         "no-write-auto-subs=".into(),
-        format!("extractor-args={YTDL_EXTRACTOR_ARGS}"),
+        format!("extractor-args={YTDL_ANON_EXTRACTOR_ARGS}"),
     ];
-    let cookies = ytdlp_cookie_file().display().to_string();
-    // mpv splits this list on commas: a path or proxy containing one would inject options.
-    if ytdlp_cookie_file().exists() && !cookies.contains(',') {
-        o.push(format!("cookies={cookies}"));
-    }
     if valid_proxy(s.proxy.trim()) {
         o.push(format!("proxy={}", s.proxy.trim()));
     }
@@ -355,14 +351,14 @@ mod tests {
         s.eq_on = true;
         s.eq_bands_db[0] = 3.0;
         s.eq_preamp_db = -2.0;
-        s.normalize = true;
+        s.normalize_mode = NormalizeMode::Dynamic;
         // Boost: headroom equal to it (plus the preamp), one curve, no limiter.
         let curve = |g0: &str| format!("firequalizer=gain_entry='entry(60,{g0});entry(170,0.0);entry(310,0.0);entry(600,0.0);entry(1000,0.0);entry(3000,0.0);entry(6000,0.0);entry(12000,0.0);entry(14000,0.0);entry(16000,0.0)'");
         assert_eq!(af_chain(&s, 100.0), format!("@ytmeq:lavfi=[volume=-5.0dB,{},dynaudnorm=f=250:g=15]", curve("3.0")));
         // Cuts only: level untouched, no limiter.
         s.eq_bands_db[0] = -3.0;
         s.eq_preamp_db = 0.0;
-        s.normalize = false;
+        s.normalize_mode = NormalizeMode::Off;
         assert_eq!(af_chain(&s, 100.0), format!("@ytmeq:lavfi=[volume=0.0dB,{}]", curve("-3.0")));
         // Positive preamp, flat bands: the limiter guards full scale.
         s.eq_bands_db[0] = 0.0;

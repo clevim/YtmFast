@@ -273,6 +273,7 @@ impl Prefetch {
                                     valid_until,
                                     quality,
                                     premium: false,
+                                    loudness_db: d.loudness_db,
                                 };
                                 let mut sh = lock(&st);
                                 sh.insert_ready(id.clone(), r);

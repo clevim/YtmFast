@@ -97,7 +97,7 @@ fn pct_encode(input: &str, out: &mut String) {
         if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
             out.push(b as char);
         } else {
-            out += &format!("%{b:02X}");
+            out.push_str(&format!("%{b:02X}"));
         }
     }
 }
