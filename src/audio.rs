@@ -10,8 +10,8 @@ use crate::settings::{EQ_FREQS, NormalizeMode, Quality, Repeat, Settings, cookie
 pub fn ytdl_format(q: Quality) -> &'static str {
     match q {
         Quality::High => "bestaudio/best",
-        Quality::Normal => "bestaudio[abr<=130]/bestaudio",
-        Quality::Low => "worstaudio/bestaudio[abr<=70]",
+        Quality::Normal => "bestaudio[abr<=130]/bestaudio/best",
+        Quality::Low => "worstaudio/bestaudio[abr<=70]/best",
     }
 }
 
@@ -89,10 +89,11 @@ pub fn update_eq(mpv: &Mpv, s: &Settings, volume: f64, sent: &mut String) -> boo
     ok
 }
 
-/// Skips webpage/configs/manifests while preserving `initial_data` so yt-dlp detects Premium.
-pub const YTDL_EXTRACTOR_ARGS: &str = "youtube:player_skip=webpage,configs;skip=hls,dash,translated_subs";
+/// `web_music,android` clients (`android` alone fails now and then): the default one's audio-only URLs answer 403 without a PO token. Skips HLS/DASH.
+/// (`player_skip=webpage,configs` breaks yt-dlp 2026.12: "new_player_ytcfg".)
+pub const YTDL_EXTRACTOR_ARGS: &str = "youtube:player_client=web_music,android;skip=hls,dash,translated_subs";
 /// Anonymous-only extractor args: skips `initial_data` too for maximum speed on public streams.
-pub const YTDL_ANON_EXTRACTOR_ARGS: &str = "youtube:player_skip=webpage,configs,initial_data;skip=hls,dash,translated_subs";
+pub const YTDL_ANON_EXTRACTOR_ARGS: &str = "youtube:player_client=web_music,android;skip=hls,dash,translated_subs";
 
 pub struct DirectStreams {
     pub audio_url: String,
@@ -197,7 +198,8 @@ pub fn ytdl_raw_options(s: &Settings) -> String {
         "ignore-config=".into(),
         "no-write-subs=".into(),
         "no-write-auto-subs=".into(),
-        format!("extractor-args={YTDL_ANON_EXTRACTOR_ARGS}"),
+        // %N% = length-prefixed value: mpv splits this list on commas, and the value has some.
+        format!("extractor-args=%{}%{YTDL_ANON_EXTRACTOR_ARGS}", YTDL_ANON_EXTRACTOR_ARGS.len()),
     ];
     if valid_proxy(s.proxy.trim()) {
         o.push(format!("proxy={}", s.proxy.trim()));
@@ -266,6 +268,11 @@ pub fn init_mpv(client_name: &str, volume: Option<f64>, video_capable: bool) -> 
             i.set_property("video", "no")?;
         }
         i.set_property("ytdl", "yes")?;
+        // Debug aid: YTMFAST_MPV_LOG=/path writes mpv's verbose log there.
+        if let Some(f) = std::env::var_os("YTMFAST_MPV_LOG") {
+            i.set_property("log-file", f.to_string_lossy().to_string())?;
+            i.set_property("msg-level", "all=v")?;
+        }
         i.set_property("idle", "yes")?;
         i.set_property("audio-client-name", client_name)?;
         i.set_property("volume-max", 100.0)?;

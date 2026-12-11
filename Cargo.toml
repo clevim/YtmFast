@@ -1,6 +1,6 @@
 [package]
 name = "ytmfast"
-version = "0.1.3"
+version = "0.1.4"
 license = "MIT"
 description = "A native YouTube Music client"
 repository = "https://github.com/clevim/YtmFast"
